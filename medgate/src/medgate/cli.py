@@ -53,6 +53,35 @@ def _cmd_import_aliases(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def _cmd_import_codes(args: argparse.Namespace) -> int:
+    from .catalog import import_codes
+
+    with session_scope() as session:
+        report = import_codes(args.file, session)
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(report.to_text())
+    return 0 if report.ok else 1
+
+
+def _cmd_resolve_version(args: argparse.Namespace) -> int:
+    """解析版本键（省份 × 就诊日期 × 年度）；解析不唯一即 HB-1 硬阻断。"""
+    from .catalog import resolve_version_key
+
+    with session_scope() as session:
+        key = resolve_version_key(session, args.region, args.date)
+    if args.json:
+        print(json.dumps(key.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        for name, value in key.to_dict().items():
+            print(f"{name}: {value}")
+    if not key.resolved:
+        print("结论：版本未唯一解析，已按 HB-1 阻断（不得取最新兜底）", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _cmd_catalog_stats(args: argparse.Namespace) -> int:
     with session_scope() as session:
         rows = session.execute(
@@ -91,6 +120,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_import_aliases)
 
     sub.add_parser("catalog-stats", help="目录统计").set_defaults(func=_cmd_catalog_stats)
+
+    p = sub.add_parser("import-codes", help="导入医保编码库")
+    p.add_argument("--file", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_import_codes)
+
+    p = sub.add_parser("resolve-version", help="解析版本键（省份 × 就诊日期 × 年度）")
+    p.add_argument("--region", default="江西-南昌", help="省份-统筹区")
+    p.add_argument("--date", default="2026-03-14", help="就诊日期")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_resolve_version)
     return parser
 
 

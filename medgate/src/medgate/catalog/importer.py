@@ -24,7 +24,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import MAX_LENGTHS, CatalogAlias, CatalogEntry
+from ..models import MAX_LENGTHS, CatalogAlias, CatalogEntry, CodeMapping
 
 # 目录文件常见表头 → 内部字段
 FIELD_ALIASES: dict[str, tuple[str, ...]] = {
@@ -503,3 +503,93 @@ def _normalize_alias_row(raw: dict[str, Any]) -> dict[str, Any]:
         row[name] = text
     row["alias_type"] = row.get("alias_type", "") or DEFAULT_ALIAS_TYPE
     return row
+
+
+def import_codes(path: str | Path, session: Session) -> ImportReport:
+    """导入医保编码库条目（五大编码库）。
+
+    编码库**月度更新**，因此唯一键是 (编码体系, 编码, 生效日期)：
+    同一编码在不同月份可以有不同版本，版本键按就诊日期取当时生效的最新一版。
+    """
+    report = ImportReport(source=str(path))
+    seen: set[tuple[str, str, str]] = set()
+    for idx, raw_row in read_rows(path):
+        report.total_rows += 1
+        # 编码表有自己的一套表头（编码体系/编码/名称/甲乙类/生效日期/…），
+        # 不走目录表的 FIELD_ALIASES，直接按原表头取值。
+        flat: dict[str, str] = {}
+        for key, value in raw_row.items():
+            flat[str(key).strip()] = "" if value is None else str(value).strip()
+
+        def pick(*names: str) -> str:
+            for n in names:
+                if flat.get(n):
+                    return flat[n]
+            return ""
+
+        code_system = pick("编码体系", "code_system")
+        code = pick("编码", "code")
+        name = pick("名称", "name")
+        class_flag = pick("甲乙类", "class_flag")
+        eff_from = pick("生效日期", "effective_from")
+        eff_to = pick("失效日期", "effective_to")
+        source_ref = pick("来源", "source_ref")
+
+        problems: list[RowIssue] = []
+        if not code_system:
+            problems.append(RowIssue(idx, "error", "code_system", "缺少编码体系", raw_row))
+        if not code:
+            problems.append(RowIssue(idx, "error", "code", "缺少编码", raw_row))
+        if not name:
+            problems.append(RowIssue(idx, "error", "name", "缺少名称", raw_row))
+        eff_from_date = _parse_date(eff_from)
+        eff_to_date = _parse_date(eff_to)
+        if eff_from_date is None:
+            problems.append(RowIssue(idx, "error", "effective_from",
+                                    f"生效日期无法解析：{eff_from!r}", raw_row))
+        if eff_to_date is None:
+            problems.append(RowIssue(idx, "error", "effective_to",
+                                    f"失效日期无法解析：{eff_to!r}", raw_row))
+        if eff_from_date and eff_to_date and eff_from_date > eff_to_date:
+            problems.append(RowIssue(idx, "error", "effective_to",
+                                    f"生效日期 {eff_from_date} 晚于失效日期 {eff_to_date}", raw_row))
+        report.issues.extend(problems)
+        if any(p.level == "error" for p in problems):
+            report.invalid += 1
+            continue
+
+        key = (code_system, code, eff_from)
+        if key in seen:
+            report.issues.append(RowIssue(idx, "error", "duplicate",
+                                          f"与本文件内既有行重复（{code_system}/{code}/{eff_from}）", raw_row))
+            report.invalid += 1
+            continue
+        seen.add(key)
+
+        exists = session.scalars(
+            select(CodeMapping).where(
+                CodeMapping.code_system == code_system,
+                CodeMapping.code == code,
+                CodeMapping.effective_from == eff_from_date,
+            )
+        ).first()
+        if exists is None:
+            session.add(CodeMapping(
+                code_system=code_system,
+                code=code,
+                name=name,
+                class_flag=class_flag or None,
+                effective_from=eff_from_date,
+                effective_to=eff_to_date,
+                source_ref=source_ref or None,
+            ))
+            report.inserted += 1
+        else:
+            exists.name = name
+            exists.class_flag = class_flag or None
+            exists.effective_to = eff_to_date
+            if source_ref:
+                exists.source_ref = source_ref
+            report.updated += 1
+    session.flush()
+    return report

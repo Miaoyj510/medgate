@@ -7,6 +7,7 @@
 """
 
 from .base import Base
+from .coding import CODE_SYSTEMS, CodeMapping
 from .catalog import (
     MAX_LENGTHS,
     CatalogAlias,
@@ -18,6 +19,8 @@ from .catalog import (
 
 __all__ = [
     "Base",
+    "CODE_SYSTEMS",
+    "CodeMapping",
     "MAX_LENGTHS",
     "CatalogAlias",
     "CatalogDiff",

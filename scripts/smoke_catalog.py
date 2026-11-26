@@ -1,13 +1,15 @@
-"""目录导入冒烟：验证导入链路端到端行为（合并后必须通过）。
+"""导入与版本键冒烟：验证端到端行为（合并后必须通过）。
 
 断言的是**期望行为**，不是退出码：示例种子文件里刻意留了 3 条异常样本，
-导入器必须精确地把它们识别为异常、不入库，并且其余 21 条全部入库。
+导入器必须精确地把它们识别为异常、不入库，并且其余 21 条全部入库；
+版本键必须在换版边界日正确切换、在无适用版本时阻断。
 
     python scripts/smoke_catalog.py
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 import uuid
@@ -17,10 +19,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "medgate" / "src"))
 
 from medgate import config, db  # noqa: E402
-from medgate.catalog import import_aliases, import_catalog  # noqa: E402
-from medgate.models import CatalogEntry  # noqa: E402
+from medgate.catalog import import_aliases, import_catalog, import_codes, resolve_version_key  # noqa: E402
+from medgate.models import CatalogEntry, CodeMapping  # noqa: E402
 
 SEED = ROOT / "medgate" / "seed" / "catalog_sample.csv"
+CODES = ROOT / "medgate" / "seed" / "codes_sample.csv"
 ALIASES = ROOT / "medgate" / "seed" / "catalog_aliases.csv"
 EXPECTED = {
     "total_rows": 24,
@@ -28,14 +31,14 @@ EXPECTED = {
     "invalid": 3,
     "warnings": 1,
     "versions": {"NRDL-2024": 5, "NRDL-2025": 16},
+    "codes_inserted": 11,
+    "aliases_inserted": 6,
 }
 
 
 def main() -> int:
     tmp = ROOT / "medgate" / ".testtmp" / uuid.uuid4().hex
     tmp.mkdir(parents=True, exist_ok=True)
-    import os
-
     os.environ["DATABASE_URL"] = f"sqlite:///{tmp / 'smoke.db'}"
     config.get_settings.cache_clear()
     db.dispose_engine()
@@ -45,29 +48,44 @@ def main() -> int:
     try:
         with db.session_scope() as session:
             report = import_catalog(SEED, session)
+            code_report = import_codes(CODES, session)
             alias_report = import_aliases(ALIASES, session)
 
+        actual = {
+            "total_rows": report.total_rows,
+            "inserted": report.inserted,
+            "invalid": report.invalid,
+            "warnings": len(report.warnings),
+            "versions": report.by_version,
+            "codes_inserted": code_report.inserted,
+            "aliases_inserted": alias_report.inserted,
+        }
         for key, expected in EXPECTED.items():
-            actual = {
-                "total_rows": report.total_rows,
-                "inserted": report.inserted,
-                "invalid": report.invalid,
-                "warnings": len(report.warnings),
-                "versions": report.by_version,
-            }[key]
-            if actual != expected:
-                failures.append(f"{key}: 期望 {expected}，实际 {actual}")
+            if actual[key] != expected:
+                failures.append(f"{key}: 期望 {expected}，实际 {actual[key]}")
 
         error_fields = sorted({i.field for i in report.errors})
         if error_fields != ["duplicate", "effective_to", "generic_name"]:
             failures.append(f"异常字段集合不符：{error_fields}")
 
         with db.session_scope() as session:
-            stored = session.query(CatalogEntry).count()
-            if stored != EXPECTED["inserted"]:
-                failures.append(f"库内条目数 {stored} ≠ {EXPECTED['inserted']}")
-        if alias_report.inserted != 6:
-            failures.append(f"别名导入 {alias_report.inserted} ≠ 6")
+            if session.query(CatalogEntry).count() != EXPECTED["inserted"]:
+                failures.append("库内目录条目数不符")
+            if session.query(CodeMapping).count() != EXPECTED["codes_inserted"]:
+                failures.append("库内编码条目数不符")
+
+            # 版本键：换版边界日切换、无适用版本阻断
+            key_new = resolve_version_key(session, "江西-南昌", "2026-03-14")
+            key_old = resolve_version_key(session, "江西-南昌", "2025-12-31")
+            key_none = resolve_version_key(session, "江西-南昌", "2023-06-01")
+            if not (key_new.resolved and key_new.catalog_version == "NRDL-2025"):
+                failures.append(f"2026-03-14 应解析到 NRDL-2025，实际 {key_new.catalog_version}")
+            if not (key_old.resolved and key_old.catalog_version == "NRDL-2024"):
+                failures.append(f"2025-12-31 应解析到 NRDL-2024，实际 {key_old.catalog_version}")
+            if key_none.resolved:
+                failures.append("2023-06-01 无生效目录版本，应当被 HB-1 阻断")
+            if key_new.code_version != "2026-01-01":
+                failures.append(f"编码版本解析异常：{key_new.code_version}")
     finally:
         db.dispose_engine()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -77,7 +95,10 @@ def main() -> int:
         for f in failures:
             print("  -", f)
         return 1
-    print("冒烟通过：24 行 → 入库 21 / 异常 3 / 警告 1，别名 6 条。")
+    print(
+        "冒烟通过：目录 24 行 → 入库 21 / 异常 3 / 警告 1；"
+        "编码 11 条；别名 6 条；版本键 2026-03-14→NRDL-2025、2025-12-31→NRDL-2024、2023-06-01 阻断。"
+    )
     return 0
 
 
