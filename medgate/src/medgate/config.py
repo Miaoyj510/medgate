@@ -8,7 +8,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # medgate/ 目录（src/medgate/config.py -> medgate/）
@@ -42,7 +42,8 @@ class Settings(BaseSettings):
 
     # --- 大模型（仅抽取、归类、说明三类辅助任务）---
     llm_mode: str = Field(default="stub", description="stub（不外发）/ api（真实调用）")
-    minimax_api_key: str = Field(default="")
+    # 用 SecretStr：repr / 打印 / 异常栈带 locals 时都不会泄出明文（评审 S2）
+    minimax_api_key: SecretStr = Field(default=SecretStr(""))
     minimax_base_url: str = Field(default="https://api.minimaxi.com/v1")
     minimax_model: str = Field(default="MiniMax-M2")
     minimax_timeout: float = Field(default=20.0)
@@ -81,7 +82,7 @@ class Settings(BaseSettings):
     @property
     def llm_enabled(self) -> bool:
         """仅在明确配置了凭据且模式为 api 时才允许外发。"""
-        return self.llm_mode == "api" and bool(self.minimax_api_key)
+        return self.llm_mode == "api" and bool(self.minimax_api_key.get_secret_value())
 
     @property
     def seed_path(self) -> Path:
@@ -98,7 +99,7 @@ class Settings(BaseSettings):
             "llm_mode": self.llm_mode,
             "llm_enabled": self.llm_enabled,
             "model": self.minimax_model if self.llm_enabled else "stub",
-            "minimax_key_set": bool(self.minimax_api_key),
+            "minimax_key_set": bool(self.minimax_api_key.get_secret_value()),
         }
 
 

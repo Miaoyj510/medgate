@@ -1,4 +1,14 @@
+import pytest
+from pydantic import ValidationError
+
 from medgate import config
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    """隔离宿主机环境变量，避免全局 DATABASE_URL/APP_ENV 导致假红（评审 S9）。"""
+    for key in ("APP_ENV", "LOG_LEVEL", "LLM_MODE", "MINIMAX_API_KEY", "DATABASE_URL"):
+        monkeypatch.delenv(key, raising=False)
 
 
 def test_defaults_are_dev_and_sqlite():
@@ -23,14 +33,15 @@ def test_env_override(monkeypatch):
     assert s.llm_enabled is True
 
 
-def test_invalid_values_are_rejected(monkeypatch):
-    monkeypatch.setenv("APP_ENV", "unknown")
+@pytest.mark.parametrize(
+    "field,value",
+    [("APP_ENV", "unknown"), ("LOG_LEVEL", "LOUD"), ("LLM_MODE", "magic")],
+)
+def test_invalid_values_are_rejected(monkeypatch, field, value):
+    monkeypatch.setenv(field, value)
     config.get_settings.cache_clear()
-    try:
+    with pytest.raises(ValidationError):
         config.get_settings()
-    except Exception:
-        return
-    raise AssertionError("非法 APP_ENV 应当被拒绝")
 
 
 def test_public_fingerprint_hides_secret(monkeypatch):
@@ -40,3 +51,18 @@ def test_public_fingerprint_hides_secret(monkeypatch):
     fingerprint = s.public_fingerprint()
     assert "super-secret-value" not in str(fingerprint)
     assert fingerprint["minimax_key_set"] is True
+
+
+def test_repr_does_not_leak_secret(monkeypatch):
+    """SecretStr：repr 里不能出现明文密钥（评审 S2）。"""
+    monkeypatch.setenv("MINIMAX_API_KEY", "super-secret-value")
+    config.get_settings.cache_clear()
+    assert "super-secret-value" not in repr(config.get_settings())
+
+
+def test_empty_secret_is_falsy(monkeypatch):
+    """空 SecretStr 本身是 truthy，必须显式取 value 判断（评审 S2 联动点）。"""
+    monkeypatch.setenv("LLM_MODE", "api")
+    config.get_settings.cache_clear()
+    s = config.get_settings()
+    assert s.llm_enabled is False

@@ -1,15 +1,36 @@
 #!/usr/bin/env bash
-# 合并后必须跑（CI 与 Linux/macOS 同源）
+# 合并后必须跑（CI 与 Linux/macOS 同源；Windows 上由 Git Bash 执行）
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
-VENV="${root}/.venv"
-if [ ! -x "${VENV}/bin/python" ]; then
-  echo "[1/5] 创建虚拟环境"
-  python3 -m venv "${VENV}"
+# 选一个 >= 3.11 的解释器（Windows 上只有 python，Linux 上通常 python3）
+PY_BIN="${PYTHON:-}"
+if [ -z "${PY_BIN}" ]; then
+  for cand in python3 python; do
+    if command -v "${cand}" >/dev/null 2>&1 && \
+       "${cand}" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+      PY_BIN="${cand}"
+      break
+    fi
+  done
 fi
-PY="${VENV}/bin/python"
+if [ -z "${PY_BIN}" ]; then
+  echo "需要 Python >= 3.11，请设置 PYTHON 环境变量" >&2
+  exit 1
+fi
+echo "使用解释器：${PY_BIN} ($(${PY_BIN} -c 'import sys;print(sys.version.split()[0])'))"
+
+VENV="${root}/.venv"
+if [ ! -x "${VENV}/bin/python" ] && [ ! -x "${VENV}/Scripts/python.exe" ]; then
+  echo "[1/5] 创建虚拟环境"
+  "${PY_BIN}" -m venv "${VENV}"
+fi
+if [ -x "${VENV}/bin/python" ]; then
+  PY="${VENV}/bin/python"
+else
+  PY="${VENV}/Scripts/python.exe"
+fi
 
 echo "[2/5] 安装依赖"
 "${PY}" -m pip install --quiet --disable-pip-version-check -e "./medgate[dev]"

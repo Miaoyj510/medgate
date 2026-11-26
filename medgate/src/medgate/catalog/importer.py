@@ -13,16 +13,18 @@
 from __future__ import annotations
 
 import csv
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import CatalogAlias, CatalogEntry
+from ..models import MAX_LENGTHS, CatalogAlias, CatalogEntry
 
 # 目录文件常见表头 → 内部字段
 FIELD_ALIASES: dict[str, tuple[str, ...]] = {
@@ -38,12 +40,18 @@ FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "effective_from": ("生效日期", "开始日期", "执行日期", "effective_from"),
     "effective_to": ("失效日期", "结束日期", "废止日期", "effective_to"),
     "source_ref": ("数据来源", "来源", "source_ref"),
+    # 别名表专用表头
+    "alias_type": ("别名类型", "alias_type"),
+    "alias_name": ("别名", "alias_name"),
 }
 REQUIRED_FIELDS = ("generic_name", "dosage_form", "spec", "class_flag", "catalog_version",
                    "effective_from", "effective_to")
 TRUE_WORDS = {"是", "公开", "有", "true", "yes", "y", "1"}
 FALSE_WORDS = {"否", "不公开", "无", "false", "no", "n", "0"}
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# 甲乙类归一（评审 Q3）：真实目录文件常写「甲类/乙类」
+CLASS_ALIASES = {"甲": "甲", "甲类": "甲", "乙": "乙", "乙类": "乙"}
+DEFAULT_ALIAS_TYPE = "通用名"
 
 
 @dataclass
@@ -67,7 +75,6 @@ class ImportReport:
     total_rows: int = 0
     inserted: int = 0
     updated: int = 0
-    skipped: int = 0
     invalid: int = 0
     by_version: dict[str, int] = field(default_factory=dict)
     issues: list[RowIssue] = field(default_factory=list)
@@ -90,7 +97,6 @@ class ImportReport:
             "total_rows": self.total_rows,
             "inserted": self.inserted,
             "updated": self.updated,
-            "skipped": self.skipped,
             "invalid": self.invalid,
             "by_version": self.by_version,
             "issues": [i.to_dict() for i in self.issues],
@@ -100,7 +106,7 @@ class ImportReport:
         lines = [
             f"来源：{self.source}",
             f"总行数：{self.total_rows}　入库：{self.inserted}　更新：{self.updated}　"
-            f"跳过：{self.skipped}　异常：{self.invalid}",
+            f"异常：{self.invalid}",
         ]
         if self.by_version:
             lines.append("按版本：" + "，".join(f"{k}={v}" for k, v in sorted(self.by_version.items())))
@@ -112,32 +118,72 @@ class ImportReport:
         return "\n".join(lines)
 
 
-def read_rows(path: str | Path) -> list[dict[str, Any]]:
-    """读取目录文件。支持 .csv 与 .xlsx（真实医保目录附件为 Excel）。"""
+def list_xlsx_sheets(path: str | Path) -> list[str]:
+    """列出 xlsx 的工作表名（用于多 sheet 提示，评审 Q4）。"""
+    from openpyxl import load_workbook
+
+    wb = load_workbook(path, read_only=True, data_only=True)
+    names = list(wb.sheetnames)
+    wb.close()
+    return names
+
+
+def read_rows(path: str | Path) -> list[tuple[int, dict[str, Any]]]:
+    """读取目录文件，返回 (物理行号, 字段字典) 序列。
+
+    支持 .csv 与 .xlsx（真实医保目录附件为 Excel）。
+    物理行号从 1 开始、表头为第 1 行、数据从第 2 行；空行会被跳过但**行号不前移**，
+    报告里的「第 N 行」因此始终指向源文件的真实位置（评审 B4）。
+    """
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"目录文件不存在：{p}")
     suffix = p.suffix.lower()
     if suffix == ".csv":
-        with p.open("r", encoding="utf-8-sig", newline="") as fh:
-            return [dict(r) for r in csv.DictReader(fh)]
+        return _read_csv(p)
     if suffix in {".xlsx", ".xlsm"}:
-        from openpyxl import load_workbook
-
-        wb = load_workbook(p, read_only=True, data_only=True)
-        ws = wb.active
-        rows = list(ws.iter_rows(values_only=True))
-        if not rows:
-            return []
-        header = [str(h).strip() if h is not None else "" for h in rows[0]]
-        out: list[dict[str, Any]] = []
-        for raw in rows[1:]:
-            if raw is None or all(v is None or str(v).strip() == "" for v in raw):
-                continue
-            out.append({header[i]: raw[i] for i in range(len(header))})
-        wb.close()
-        return out
+        return _read_xlsx(p)
     raise ValueError(f"不支持的文件类型：{suffix}（支持 .csv / .xlsx）")
+
+
+def _read_csv(path: Path) -> list[tuple[int, dict[str, Any]]]:
+    """CSV：优先 UTF-8（含 BOM），失败回退 GBK（Excel「CSV ANSI」导出）。"""
+    last_error: UnicodeDecodeError | None = None
+    for encoding in ("utf-8-sig", "gbk"):
+        try:
+            with path.open("r", encoding=encoding, newline="") as fh:
+                reader = csv.DictReader(fh)
+                rows: list[tuple[int, dict[str, Any]]] = []
+                for record in reader:
+                    if not record:
+                        continue
+                    rows.append((reader.line_num, dict(record)))
+                return rows
+        except UnicodeDecodeError as exc:
+            last_error = exc
+            continue
+    raise ValueError(
+        f"文件编码无法识别（UTF-8 / GBK 均失败），请另存为 UTF-8 后重试：{path}"
+    ) from last_error
+
+
+def _read_xlsx(path: Path) -> list[tuple[int, dict[str, Any]]]:
+    """xlsx：只读首个工作表；行短于表头时补 None，不因畸形行整批崩溃。"""
+    from openpyxl import load_workbook
+
+    wb = load_workbook(path, read_only=True, data_only=True)
+    ws = wb.active
+    rows: list[tuple[int, dict[str, Any]]] = []
+    header: list[str] = []
+    for row_index, raw in enumerate(ws.iter_rows(values_only=True), start=1):
+        if row_index == 1:
+            header = [str(h).strip() if h is not None else "" for h in raw]
+            continue
+        if raw is None or all(v is None or str(v).strip() == "" for v in raw):
+            continue
+        rows.append((row_index, {header[i]: raw[i] for i in range(min(len(header), len(raw)))}))
+    wb.close()
+    return rows
 
 
 def _normalize_header(name: str) -> str | None:
@@ -150,13 +196,24 @@ def _normalize_header(name: str) -> str | None:
 
 
 def _map_row(raw: dict[str, Any]) -> dict[str, Any]:
+    """表头映射 + 值归一。
+
+    Excel 数值单元格读出来是 int/float（规格列写 0.25、版本列写 2026 都很常见），
+    这里统一转成去除首尾空白的字符串，避免后续拼键时抛 TypeError（评审 B3）。
+    """
     mapped: dict[str, Any] = {}
     for key, value in raw.items():
         field_name = _normalize_header(key)
         if field_name is None:
             continue
-        if isinstance(value, str):
+        if value is None:
+            value = ""
+        elif isinstance(value, str):
             value = value.strip()
+        elif isinstance(value, float) and value.is_integer():
+            value = str(int(value))
+        else:
+            value = str(value).strip()
         mapped[field_name] = value
     return mapped
 
@@ -174,7 +231,7 @@ def _parse_date(value: Any) -> date | None:
             return datetime.strptime(text, "%Y-%m-%d").date()
         except ValueError:
             return None
-    for fmt in ("%Y/%m/%d", "%Y.%m.%d", "%Y年%m月%d日"):
+    for fmt in ("%Y/%m/%d", "%Y.%m.%d", "%Y年%m月%d日", "%Y-%m-%d"):
         try:
             return datetime.strptime(text, fmt).date()
         except ValueError:
@@ -196,11 +253,30 @@ def _parse_bool(value: Any) -> bool | None:
 
 
 def _parse_float(value: Any) -> float | None:
+    """解析有限数值。
+
+    float() 接受 nan / inf / Infinity，若直接放行，inf 会让下游「价格 <= 限价」
+    恒真、打穿 HB-2 限价闸门，nan 在 SQLite 下还会静默变 NULL（评审 B5）。
+    """
     if value in (None, ""):
         return None
     try:
-        return float(str(value).strip())
-    except ValueError:
+        parsed = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
+
+
+def _parse_money(value: Any) -> Decimal | None:
+    """金额统一为 4 位小数的 Decimal（评审 Q2：限价是边界比较，浮点会误判）。"""
+    parsed = _parse_float(value)
+    if parsed is None:
+        return None
+    try:
+        return Decimal(str(parsed)).quantize(Decimal("0.0001"))
+    except (InvalidOperation, ValueError):
         return None
 
 
@@ -229,9 +305,17 @@ def validate_row(row: dict[str, Any], row_no: int) -> list[RowIssue]:
                                f"生效日期 {eff_from} 晚于失效日期 {eff_to}", row))
 
     class_flag = str(row.get("class_flag") or "").strip()
-    if class_flag and class_flag not in {"甲", "乙"}:
-        issues.append(RowIssue(row_no, "error", "class_flag",
-                               f"甲乙类只能是「甲」或「乙」，收到 {class_flag!r}", row))
+    if class_flag:
+        class_flag = CLASS_ALIASES.get(class_flag, class_flag)
+        if class_flag not in {"甲", "乙"}:
+            issues.append(RowIssue(row_no, "error", "class_flag",
+                                   f"甲乙类只能是「甲」或「乙」（或「甲类/乙类」），收到 {row.get('class_flag')!r}", row))
+
+    for field_name, max_len in MAX_LENGTHS.items():
+        value = row.get(field_name)
+        if isinstance(value, str) and len(value) > max_len:
+            issues.append(RowIssue(row_no, "error", field_name,
+                                   f"字段超长（{len(value)} > {max_len} 字符），SQLite 放行但 PostgreSQL 会失败", row))
 
     limit_price = _parse_float(row.get("limit_price"))
     price_public = _parse_bool(row.get("price_public"))
@@ -256,12 +340,13 @@ def validate_row(row: dict[str, Any], row_no: int) -> list[RowIssue]:
 
 def _to_entry(row: dict[str, Any]) -> CatalogEntry:
     price_public = _parse_bool(row.get("price_public"))
-    limit_price = _parse_float(row.get("limit_price"))
-    if price_public is False:
-        limit_price = None          # 限价不公开 → 不保留任何价格值
-    elif price_public is None:
+    if price_public is None:
         price_public = True
+    # 限价不公开 → 不保留任何价格值（FR-COST-03 / HB-2）
+    limit_price = None if price_public is False else _parse_money(row.get("limit_price"))
     protocol = row.get("protocol_period")
+    class_flag = CLASS_ALIASES.get(str(row.get("class_flag") or "").strip(),
+                                   str(row.get("class_flag") or "").strip())
     return CatalogEntry(
         catalog_version=str(row.get("catalog_version") or "").strip(),
         effective_from=_parse_date(row.get("effective_from")),
@@ -269,7 +354,7 @@ def _to_entry(row: dict[str, Any]) -> CatalogEntry:
         generic_name=str(row.get("generic_name") or "").strip(),
         dosage_form=str(row.get("dosage_form") or "").strip(),
         spec=str(row.get("spec") or "").strip(),
-        class_flag=str(row.get("class_flag") or "").strip(),
+        class_flag=class_flag,
         restriction_text=(str(row["restriction_text"]).strip()
                           if row.get("restriction_text") else None),
         limit_price=limit_price,
@@ -295,7 +380,16 @@ def import_catalog(
     rows = read_rows(path)
     seen: dict[str, int] = {}
 
-    for idx, raw_row in enumerate(rows, start=2):   # 2 = 表头之后的第一行
+    if Path(path).suffix.lower() in {".xlsx", ".xlsm"}:
+        sheets = list_xlsx_sheets(path)
+        if len(sheets) > 1:
+            report.issues.append(RowIssue(
+                1, "warning", "sheet",
+                f"文件含多个工作表（{'、'.join(sheets)}），本轮只导入首个工作表 {sheets[0]}；"
+                "如需全部导入请先拆分或改用命令行参数指定工作表",
+                {}))
+
+    for idx, raw_row in rows:   # idx = 源文件物理行号
         report.total_rows += 1
         row = _map_row(raw_row)
         if default_version and not row.get("catalog_version"):
@@ -311,13 +405,13 @@ def import_catalog(
             report.invalid += 1
             continue
 
-        key = "|".join([
-            str(row.get("catalog_version") or ""),
-            row["generic_name"], row["dosage_form"], row["spec"],
-        ])
+        key = "|".join(
+            str(row.get(field_name) or "").strip()
+            for field_name in ("catalog_version", "generic_name", "dosage_form", "spec")
+        )
         if key in seen:
             report.issues.append(RowIssue(idx, "error", "duplicate",
-                                          f"与第 {seen[key]} 行重复（通用名+剂型规格相同），保留首条",
+                                          f"与第 {seen[key]} 行重复（同目录版本下 通用名+剂型规格 相同），保留首条",
                                           row))
             report.invalid += 1
             continue
@@ -341,25 +435,34 @@ def import_catalog(
                          "limit_price", "price_public", "protocol_period", "source_ref"):
                 setattr(existing, attr, getattr(entry, attr))
             report.updated += 1
+            report.by_version[entry.catalog_version] = report.by_version.get(entry.catalog_version, 0) + 1
     session.flush()
     return report
 
 
 def import_aliases(path: str | Path, session: Session) -> ImportReport:
-    """导入名称别名表（院内名 / 商品名 → 通用名 + 剂型规格）。"""
+    """导入名称别名表（院内名 / 商品名 → 通用名 + 剂型规格）。
+
+    · 别名类型归一后再查重与落库（评审 B2：原先查重用原值、落库用归一值，
+      缺类型列时二次导入会撞唯一约束）；
+    · 表头走统一归一（评审 S13）；
+    · 命中已有别名时真正更新字段（评审 S3）。
+    """
     report = ImportReport(source=str(path))
-    for idx, raw_row in enumerate(read_rows(path), start=2):
+    for idx, raw_row in read_rows(path):
         report.total_rows += 1
-        alias_type = str(raw_row.get("别名类型") or raw_row.get("alias_type") or "").strip()
-        alias_name = str(raw_row.get("别名") or raw_row.get("alias_name") or "").strip()
-        generic_name = str(raw_row.get("通用名") or raw_row.get("generic_name") or "").strip()
-        dosage_form = str(raw_row.get("剂型") or raw_row.get("dosage_form") or "").strip()
-        spec = str(raw_row.get("规格") or raw_row.get("spec") or "").strip()
+        row = _normalize_alias_row(raw_row)
+        alias_type = row.get("alias_type", "")
+        alias_name = row.get("alias_name", "")
+        generic_name = row.get("generic_name", "")
+        dosage_form = row.get("dosage_form", "")
+        spec = row.get("spec", "")
         if not alias_name or not generic_name:
             report.issues.append(RowIssue(idx, "error", "alias_name",
                                           "别名与通用名均为必填", raw_row))
             report.invalid += 1
             continue
+        norm_key = _norm_key(alias_name, dosage_form, spec)
         exists = session.scalars(
             select(CatalogAlias).where(
                 CatalogAlias.alias_type == alias_type,
@@ -369,16 +472,34 @@ def import_aliases(path: str | Path, session: Session) -> ImportReport:
         ).first()
         if exists is None:
             session.add(CatalogAlias(
-                alias_type=alias_type or "通用名",
+                alias_type=alias_type,
                 alias_name=alias_name,
-                norm_key=_norm_key(alias_name, dosage_form, spec),
+                norm_key=norm_key,
                 generic_name=generic_name,
                 dosage_form=dosage_form or None,
                 spec=spec or None,
-                source_ref=str(raw_row.get("来源") or "").strip() or None,
+                source_ref=row.get("source_ref") or None,
             ))
             report.inserted += 1
         else:
+            exists.norm_key = norm_key
+            exists.dosage_form = dosage_form or None
+            exists.spec = spec or None
+            if row.get("source_ref"):
+                exists.source_ref = row["source_ref"]
             report.updated += 1
     session.flush()
     return report
+
+
+def _normalize_alias_row(raw: dict[str, Any]) -> dict[str, Any]:
+    """别名行归一：表头走统一映射，值去空白，别名类型缺省为「通用名」。"""
+    row: dict[str, Any] = {}
+    for key, value in raw.items():
+        name = _normalize_header(key)
+        if name is None:
+            continue
+        text = "" if value is None else str(value).strip()
+        row[name] = text
+    row["alias_type"] = row.get("alias_type", "") or DEFAULT_ALIAS_TYPE
+    return row

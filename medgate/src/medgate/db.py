@@ -6,15 +6,17 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
 from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from .config import get_settings
+from .logging_setup import setup_logging
 
 _engine: Engine | None = None
 _session_factory: sessionmaker[Session] | None = None
@@ -25,13 +27,20 @@ def ensure_sqlite_dir(url: str) -> None:
 
     全新检出（或 CI）时 data/ 目录并不在版本库里，SQLite 会直接报
     "unable to open database file"。这里在连接前把目录建出来。
+
+    用 SQLAlchemy 的 make_url 解析，天然覆盖 sqlite+pysqlite:/// 驱动前缀、
+    查询参数与 :memory:（评审 S7：原先按字符串切分会在 POSIX 下建出垃圾目录）。
     """
     if not url.startswith("sqlite"):
         return
-    path_part = url.split("sqlite:///", 1)[-1]
-    if not path_part or path_part == ":memory:":
+    try:
+        parsed = make_url(url)
+    except Exception:  # noqa: BLE001
         return
-    target = Path(path_part)
+    database = parsed.database
+    if not database or database == ":memory:":
+        return
+    target = Path(database)
     if not target.is_absolute():
         target = Path.cwd() / target
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -72,13 +81,19 @@ def session_scope() -> Iterator[Session]:
 
 
 def check_connection() -> tuple[bool, str]:
-    """连通性自检：返回 (是否连通, 说明)。用于健康检查与启动自检。"""
+    """连通性自检：返回 (是否连通, 说明)。用于健康检查与启动自检。
+
+    返回值**不包含异常原文**——连接串写错时异常里常带口令（评审 S1，
+    这个函数是规划中 /health 的数据源）。完整异常只进 debug 日志。
+    """
     try:
         with get_engine().connect() as conn:
             conn.execute(text("SELECT 1"))
         return True, "ok"
     except Exception as exc:  # noqa: BLE001
-        return False, f"{type(exc).__name__}: {exc}"
+        setup_logging()
+        logging.getLogger("medgate.db").debug("数据库连接失败", exc_info=True)
+        return False, f"连接失败（{type(exc).__name__}），详见服务日志"
 
 
 def init_db() -> None:

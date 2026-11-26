@@ -40,7 +40,7 @@ def _cmd_import_catalog(args: argparse.Namespace) -> int:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
     else:
         print(report.to_text())
-    return 0 if report.ok else 2
+    return 0 if report.ok else 1
 
 
 def _cmd_import_aliases(args: argparse.Namespace) -> int:
@@ -50,7 +50,7 @@ def _cmd_import_aliases(args: argparse.Namespace) -> int:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
     else:
         print(report.to_text())
-    return 0 if report.ok else 2
+    return 0 if report.ok else 1
 
 
 def _cmd_catalog_stats(args: argparse.Namespace) -> int:
@@ -104,7 +104,12 @@ def main(argv: list[str] | None = None) -> int:
                 pass
     args = build_parser().parse_args(argv)
     setup_logging(args.log_level or get_settings().log_level)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (FileNotFoundError, ValueError, UnicodeDecodeError) as exc:
+        # 面向用户的干净错误，不抛 traceback（traceback 会带内部路径）（评审 S12）
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

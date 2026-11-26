@@ -8,6 +8,7 @@
 
 from .base import Base
 from .catalog import (
+    MAX_LENGTHS,
     CatalogAlias,
     CatalogDiff,
     CatalogEntry,
@@ -17,6 +18,7 @@ from .catalog import (
 
 __all__ = [
     "Base",
+    "MAX_LENGTHS",
     "CatalogAlias",
     "CatalogDiff",
     "CatalogEntry",

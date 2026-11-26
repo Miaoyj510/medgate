@@ -3,18 +3,42 @@
 drug_catalog          目录条目主表：一行 = 一个 (目录版本, 通用名, 剂型规格)
 drug_catalog_alias    名称别名与归一（院内名 / 商品名 → 通用名）
 drug_protocol         协议期信息
-price_standard        限价与价格版本
+price_standard        限价与价格版本（**限价判定的权威来源**）
 catalog_diff          版本间差异（由版本维护流程写入，见 FR-RULE-03）
+
+关于限价与协议期的唯一性（评审待确认 Q1 的裁决）：
+  · `drug_catalog.limit_price` 与 `drug_catalog.protocol_period` 是**导入暂存位**，
+    承载"该目录版本下的全国参考值"，便于导入校验与人工比对；
+  · **任何限价/协议期判定一律走 `price_standard` 与 `drug_protocol`**，
+    因为它们带 price_version 与 region_code 两维，是「省份 × 就诊日期 × 年度」
+    三维版本键（NFR-03）的落点；
+  · 判定层不得直接读 `drug_catalog.limit_price`，否则会绕过版本键。
+
+金额统一用 Numeric(12,4)（评审待确认 Q2 的裁决）：限价判定是边界比较，
+浮点误差在「价格 == 限价」「超限价几分钱」场景会误判。SQLite 下 Numeric
+以 Decimal 精确返回，PostgreSQL 下为原生 numeric。
 """
 
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 
-from sqlalchemy import Boolean, Date, Float, ForeignKey, Index, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, ForeignKey, Index, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base
+
+# 字段长度上限（与数据库列宽一致，导入层据此校验，避免 SQLite 放行、PG 整批失败）
+MAX_LENGTHS: dict[str, int] = {
+    "generic_name": 128,
+    "dosage_form": 64,
+    "spec": 64,
+    "catalog_version": 32,
+    "class_flag": 4,
+    "protocol_period": 32,
+    "source_ref": 256,
+}
 
 
 class CatalogEntry(Base):
@@ -37,9 +61,9 @@ class CatalogEntry(Base):
     spec: Mapped[str] = mapped_column(String(64))
     class_flag: Mapped[str] = mapped_column(String(4))          # 甲 / 乙
     restriction_text: Mapped[str | None] = mapped_column(Text)  # 限定支付范围（备注）
-    limit_price: Mapped[float | None] = mapped_column(Float)    # 支付标准
+    limit_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))  # 导入暂存位
     price_public: Mapped[bool] = mapped_column(Boolean, default=True)
-    protocol_period: Mapped[str | None] = mapped_column(String(32))
+    protocol_period: Mapped[str | None] = mapped_column(String(32))  # 导入暂存位
     source_ref: Mapped[str | None] = mapped_column(String(256))
 
     protocol: Mapped["DrugProtocol"] = relationship(back_populates="entry", uselist=False)
@@ -71,7 +95,7 @@ class CatalogAlias(Base):
 
 
 class DrugProtocol(Base):
-    """协议期药品的协议区间（FR-CAT-07）。"""
+    """协议期药品的协议区间（FR-CAT-07）。判定以此表为准。"""
 
     __tablename__ = "drug_protocol"
     __table_args__ = (UniqueConstraint("catalog_entry_id", name="uq_protocol_entry"),)
@@ -86,7 +110,10 @@ class DrugProtocol(Base):
 
 
 class PriceStandard(Base):
-    """限价与价格版本（按 catalog_id + price_version + 省份）。"""
+    """限价与价格版本（catalog_id + price_version + region_code）。
+
+    **限价判定的权威来源**：带价格版本与地区维度，可被三维版本键精确定位。
+    """
 
     __tablename__ = "price_standard"
     __table_args__ = (
@@ -97,7 +124,7 @@ class PriceStandard(Base):
     catalog_entry_id: Mapped[int] = mapped_column(ForeignKey("drug_catalog.id", ondelete="CASCADE"))
     price_version: Mapped[str] = mapped_column(String(32))
     region_code: Mapped[str] = mapped_column(String(32))     # 省份或统筹区
-    limit_price: Mapped[float | None] = mapped_column(Float)
+    limit_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
     effective_from: Mapped[date | None] = mapped_column(Date)
     effective_to: Mapped[date | None] = mapped_column(Date)
 

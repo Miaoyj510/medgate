@@ -70,7 +70,7 @@ git merge --no-ff review/medgate-v1
 .\scripts\verify.ps1
 ```
 
-`scripts/verify.ps1` 依次执行：建虚拟环境 → 安装依赖 → ruff 静态检查 → pytest 全量用例 → 目录导入冒烟（init-db / import-catalog / catalog-stats）。
+`scripts/verify.ps1`（Windows）与 `scripts/verify.sh`（CI/Linux，Windows 上由 Git Bash 执行）依次执行：建虚拟环境 → 安装依赖 → ruff 静态检查 → pytest 全量用例 → **库级导入冒烟**（`scripts/smoke_catalog.py` 直接调库函数导入目录与别名，断言计数与异常字段集合，不走 CLI）。
 **verify 未通过 = 合并未完成。**
 
 ## 7. 上传 GitHub
