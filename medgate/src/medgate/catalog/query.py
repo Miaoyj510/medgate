@@ -20,7 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import CatalogAlias, CatalogEntry, PriceStandard
-from .version import VersionKey
+from .version import VersionBlockedError, VersionKey
 
 # 用途（决定返回哪些字段，防止跨语义取用）
 PURPOSE_EXISTENCE = "EXISTENCE"                  # 只看"在不在目录里"
@@ -128,6 +128,12 @@ def query_catalog(
     """
     if purpose not in PURPOSES:
         raise ValueError(f"未知的查询用途：{purpose}")
+    if not version_key.resolved:
+        # 版本未唯一解析时**不得继续查询**（否则会静默返回"目录里没有"，
+        # 把"版本不确定"伪装成"药品不存在"，直接破坏 HB-1）
+        raise VersionBlockedError(
+            version_key.blocked_reason or "版本无法解析", version_key.catalog_candidates
+        )
 
     catalog_version = version_key.catalog_version
     query_name = (name or "").strip()

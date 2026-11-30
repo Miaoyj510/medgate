@@ -145,3 +145,12 @@ def test_mapping_import_is_idempotent(session):
     assert report.inserted == 0
     assert report.updated == 12
     assert report.total_rows == 12
+
+
+def test_code_name_mismatch_is_invalid(session):
+    """编码与明细名称对不上 → 编码不符（不能只看编码在不在库）。"""
+    lines = [{"line_ref": "L1", "code": "Z200701", "name": "二甲双胍缓释片", "price": 0.42}]
+    result = review_fee_lines(session, lines, _key(session))
+    line = result.lines[0]
+    assert line.covered is False
+    assert any("编码与名称不一致" in c.quote for c in line.clues)

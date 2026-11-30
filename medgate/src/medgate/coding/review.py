@@ -234,7 +234,21 @@ def review_fee_lines(
                                 "hint": "核对编码库月度版本与该编码的生效区间"})
                 mapped_code = None
             else:
-                # 3) 甲乙类一致性：编码库标识 vs 目录条目标识
+                # 3) 编码与名称一致性：编码库里的名称与明细名称对不上 → 编码不符
+                if name:
+                    code_row = _lookup_code(session, mapped_code, None, day)
+                    if code_row is not None and code_row.name and code_row.name != name:
+                        clues.append(CodingClue(
+                            category=CATEGORY_CODE_INVALID, rule_code=RULE_CODE_INVALID,
+                            quote=f"编码与名称不一致：编码 {mapped_code} 在编码库中对应「{code_row.name}」，明细名称为「{name}」",
+                            source_ref="code_mapping（编码库）",
+                            version_triple=triple, confidence=0.9,
+                            undetermined_reason="编码与药品名称不一致，需人工确认",
+                            detail={"code": mapped_code, "code_name": code_row.name, "line_name": name},
+                        ))
+                        undetermined = undetermined or "编码与药品名称不一致，需人工确认"
+
+                # 4) 甲乙类一致性：编码库标识 vs 目录条目标识
                 cat = query_catalog(session, name=name, purpose=PURPOSE_CLASS,
                                     version_key=version_key)
                 if cat.entries:

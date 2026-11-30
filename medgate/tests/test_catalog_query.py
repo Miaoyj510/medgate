@@ -199,3 +199,13 @@ def test_ambiguous_generic_name_without_spec_returns_candidates(session):
     assert result.match_type == MATCH_CANDIDATE
     assert result.found is False
     assert len(result.candidates) == 2
+
+
+def test_unresolved_version_key_is_rejected(session):
+    """版本未唯一解析时必须抛 HB-1，不得静默当成"目录里没有"（HB-1 精神）。"""
+    from medgate.catalog import VersionBlockedError
+
+    broken = _key(session, day="2023-06-01")
+    assert broken.resolved is False
+    with pytest.raises(VersionBlockedError):
+        query_catalog(session, name="阿莫西林胶囊", purpose=PURPOSE_EXISTENCE, version_key=broken)
