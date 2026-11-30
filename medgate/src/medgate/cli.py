@@ -82,6 +82,26 @@ def _cmd_resolve_version(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_query_catalog(args: argparse.Namespace) -> int:
+    """目录确定性查询（精确匹配 / 候选集 / 未判定原因）。"""
+    from .catalog import query_catalog, resolve_version_key
+
+    with session_scope() as session:
+        key = resolve_version_key(session, args.region, args.date)
+        if not key.resolved:
+            print(f"版本未唯一解析，已按 HB-1 阻断：{key.blocked_reason}", file=sys.stderr)
+            return 1
+        result = query_catalog(session, name=args.name, spec=args.spec,
+                               purpose=args.purpose, version_key=key)
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        for name, value in result.to_dict().items():
+            print(f"{name}: {value}")
+    # 未命中或只有候选集 → 未判定，退出码 1
+    return 0 if result.found else 1
+
+
 def _cmd_catalog_stats(args: argparse.Namespace) -> int:
     with session_scope() as session:
         rows = session.execute(
@@ -125,6 +145,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--file", required=True)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=_cmd_import_codes)
+
+    p = sub.add_parser("query-catalog", help="目录确定性查询")
+    p.add_argument("--name", required=True, help="通用名 / 商品名 / 院内名")
+    p.add_argument("--spec", default=None, help="剂型规格")
+    p.add_argument("--purpose", default="EXISTENCE",
+                   help="EXISTENCE / REIMBURSEMENT_SCOPE / LIMIT_PRICE / CLASS")
+    p.add_argument("--region", default="江西-南昌")
+    p.add_argument("--date", default="2026-03-14")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_query_catalog)
 
     p = sub.add_parser("resolve-version", help="解析版本键（省份 × 就诊日期 × 年度）")
     p.add_argument("--region", default="江西-南昌", help="省份-统筹区")

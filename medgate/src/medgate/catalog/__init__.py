@@ -8,6 +8,19 @@ from .importer import (
     import_codes,
     read_rows,
 )
+from .query import (
+    MATCH_CANDIDATE,
+    MATCH_EXACT,
+    MATCH_NOT_FOUND,
+    PURPOSE_CLASS,
+    PURPOSE_EXISTENCE,
+    PURPOSE_LIMIT_PRICE,
+    PURPOSE_REIMBURSEMENT_SCOPE,
+    CatalogMatch,
+    CatalogQueryResult,
+    query_catalog,
+    resolve_alias,
+)
 from .version import (
     VersionBlockedError,
     VersionKey,
@@ -17,6 +30,15 @@ from .version import (
 )
 
 __all__ = [
+    "MATCH_CANDIDATE",
+    "MATCH_EXACT",
+    "MATCH_NOT_FOUND",
+    "PURPOSE_CLASS",
+    "PURPOSE_EXISTENCE",
+    "PURPOSE_LIMIT_PRICE",
+    "PURPOSE_REIMBURSEMENT_SCOPE",
+    "CatalogMatch",
+    "CatalogQueryResult",
     "ImportReport",
     "RowIssue",
     "VersionBlockedError",
@@ -26,6 +48,8 @@ __all__ = [
     "import_catalog",
     "import_codes",
     "parse_region",
+    "query_catalog",
+    "resolve_alias",
     "read_rows",
     "resolve_version_key",
 ]
