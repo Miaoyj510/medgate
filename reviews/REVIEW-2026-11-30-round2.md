@@ -2,7 +2,17 @@
 
 - **评审范围**：① 第 1 轮评审意见（B1—B5 / S1—S13 / Q1—Q4）落实情况；② 增量 1.3 版本键解析（`catalog/version.py`、`models/coding.py`、`catalog/importer.py::import_codes`、`cli.py::import-codes/resolve-version`、`tests/test_catalog_version.py`、`scripts/smoke_catalog.py`、`seed/codes_sample.csv`）。只评审代码与实现，不评审 PRD 口径与文档结构。
 - **评审提交**：`afb28d5`（含增量 1.3 主体 `000f1c5`），分支 `review/medgate-v1`，工作目录 `医疗项目\.worktrees\评审`。
-  > 评审进行中实现方又推了三个提交到 main（`0ec8a1b` 增量 1.4、`59315c8` 增量 1.5、`c7d0df7` 修版本键防护），`review/medgate-v1` 已被 fast-forward 到 `c7d0df7`。**本报告所有行号引用的 `version.py` 与 `importer.py` 在这三个提交中未被改动**，结论对 HEAD 同样成立；涉及 1.4 之处已单独注明。1.4/1.5 本体属第 3 轮范围。
+  > 评审进行中实现方又推了三个提交到 main（`0ec8a1b` 增量 1.4、`59315c8` 增量 1.5、`c7d0df7` 修版本键防护），`review/medgate-v1` 已被 fast-forward 到 `c7d0df7`。
+  > **本报告的 `file:行` 一律指评审提交 `afb28d5`。** 其中被引用的 `catalog/version.py`、`catalog/importer.py`、`models/catalog.py`、`models/coding.py`、`tests/test_catalog_version.py`、`tests/test_catalog_import.py`、`medgate/pyproject.toml`、`config.py`、`db.py`、`.env.example`、`ci.yml`、`verify.sh` 在 1.4/1.5 中**未被改动**，行号与结论对 HEAD 同样成立；只有两个文件行号有位移：
+  >
+  > | 引用处 | afb28d5 | HEAD（`c7d0df7`） |
+  > | --- | --- | --- |
+  > | `cli.py` 导入命令退码 `return 0 if report.ok else 1` | `:43 / :53 / :65` | `:44 / :54 / :66 / :95` |
+  > | `cli.py` HB-1 阻断出口 | `:81` | `:81`（另新增 `:107`、`:122` 两处同语义） |
+  > | `cli.py` `main()` 异常捕获 | `:149-152` | `:220-223` |
+  > | `scripts/smoke_catalog.py` 版本键断言 | `:86-96` | `:78-88` |
+  >
+  > 1.4/1.5 本体不在本轮范围（第 3 轮任务书已覆盖），但涉及 1.4 之处已逐条注明。
 - **验证方式与结果**：
   - 因授权限制无法执行 `powershell -File scripts/verify.ps1`（`-ExecutionPolicy Bypass` 被拦），改用**仓库自带的同源脚本** `bash scripts/verify.sh`（WORKFLOW.md 明确「Windows 上由 Git Bash 执行」，CI 亦直接调用它）+ 单独跑 ruff/pytest/冒烟。
   - 为把 1.3 与后续增量隔离，另用 `git archive afb28d5` 导出到 `.testtmp/v13/` 单独跑一遍：**ruff `All checks passed!` → pytest 46 collected 全过 → 冒烟通过（目录 24→21/3/1、编码 11、别名 6、版本键三项断言）**。HEAD（`c7d0df7`）跑 `verify.sh`：**ruff 通过 → pytest 69 全过 → 冒烟通过 → 全部通过。**
@@ -33,7 +43,7 @@
 | S5 | `importer.py:545-552`（编码侧 `effective_to` 缺失即 error）、`:47-48`（目录侧 `REQUIRED_FIELDS` 含 `effective_to`）、`models/coding.py:35`、`models/catalog.py:58` | 「长期有效 / 尚未公布废止日期」的条目现在必须填一个失效日期，否则整行被拒。已复现（第六节 G 第 6 行）：留空 →「失效日期无法解析：''」invalid=1 | 若允许留空（列改 nullable + 解析侧把 NULL 当「未废止」），必须与 B2/B4 的 `effective_to IS NULL` 分支**一起改**——现在的候选查询用 `effective_to >= day`，一旦放开 NULL 就会静默漏版本（NULL 永不满足比较），比报错更糟；若坚持必填，请在 `.env.example`/导入规范里定哨兵值（如 `9999-12-31`）并在报告文案提示 |
 | S6 | `version.py:53-58`（`version_triple`） | 三元组的两个日期恒等于就诊日期，**不含目录真实生效区间、不含价格版本、不含编码版本**（第六节 F 输出 `2026-06-01~2026-06-01@NRDL-2025`）。回答任务书追问 7——两个日期相同确实信息不足：条目窗口被后续导入更新（`importer.py:434-436` 会覆盖 `effective_from/to`）后，同一把 triple 不变而实际版本区间已变，回放时无法发现 | 改成 `{catalog_effective_from}~{catalog_effective_to}@{catalog_version}#{price_version}#{code_version}`（解析时顺带把版本窗口取出来），或者老实把 triple 定位为「人读摘要」、在 docstring 写清固化载荷是 `to_dict()` 全量（含 degraded_flags），别让 8.11 的回放契约建在一个有损字符串上 |
 | S7 | `version.py:111`、`:114-123`、`:148` | 回答任务书追问 2：三维里**只有「就诊日期」参与了目录版本筛选**。省份/统筹区只进价格查询（`:185`），目录候选与编码版本都跟地区无关；`VersionKey.region` 存的其实是**统筹区**（`:148`），字段名易误读。今天国家目录全国唯一，所以不出错；但属地增补目录 / 省定规则接入时这把键无法区分属地，而文档写的是「省份 × 就诊日期 × 年度」三维 | 要么现在就把 region 条件带进目录/编码查询（先默认 `"CN"`，表加列即可），要么把 docstring 与开发进度里的「三维」改成「目录版本轴 + 编码轴 + 价格属地轴」，避免下游误以为省份已参与判定；`region` 改名 `city`/`统筹区` |
-| S8 | `tests/test_catalog_version.py:19-34`、`:99-104`、`:114-116`；`scripts/smoke_catalog.py:79-96`；`tests/test_catalog_import.py:203` | 测试缺口正好盖住了本轮四个阻断：**全仓 tests 与冒烟里没有任何一处插入过 `PriceStandard`**（grep `PriceStandard` 在 1.3 的 tests/scripts 命中 0），所以 `test_missing_price_version_degrades_without_blocking` 断言的是「库里根本没价格数据」，价格轴的真实分支（多版本、区间、属地）零覆盖；编码版本只测 happy path；xlsx 只测字符串日期；`import_codes` 没有任何异常样本用例 | 每条阻断项配一条红→绿用例：价格行区间外不得命中（B2）、价格多版本→降级文案正确（S2）、编码库全过期→显式降级（B4）、跨库分别取版（B4）、真日期单元格 xlsx 可导入（B1）、codes 超长/非白名单体系/同日期异写法（S3/S4）；冒烟再加一条「插一条价格行后 resolve」的断言，让价格轴进入必跑路径 |
+| S8 | `tests/test_catalog_version.py:19-34`、`:99-104`、`:114-116`；`scripts/smoke_catalog.py:79-96`；`tests/test_catalog_import.py:203` | 测试缺口正好盖住了本轮四个阻断：**1.3 的 tests 与冒烟里没有任何一处插入过 `PriceStandard`**（`git archive afb28d5` 隔离跑 grep，命中 0），所以 `test_missing_price_version_degrades_without_blocking` 断言的是「库里根本没价格数据」，价格轴的真实分支（多版本、区间、属地）零覆盖；编码版本只测 happy path；xlsx 只测字符串日期；`import_codes` 没有任何异常样本用例 | 每条阻断项配一条红→绿用例：价格行区间外不得命中（B2）、价格多版本→降级文案正确（S2）、编码库全过期→显式降级（B4）、跨库分别取版（B4）、真日期单元格 xlsx 可导入（B1）、codes 超长/非白名单体系/同日期异写法（S3/S4）；冒烟再加一条「插一条价格行后 resolve」的断言，让价格轴进入必跑路径。（HEAD 起 `tests/test_catalog_query.py:129` 才开始造价格行，但那是测 1.4 的取数，`_resolve_price_version` 的区间/属地/多版本分支仍零覆盖） |
 | S9 | `开发进度.md:1.3 表格`、`1.2 表格`、`1.1 表格` | 用例条数又与实测不符（第 1 轮 S11 同类回归）：`test_catalog_version.py` 写「14 条用例」实测 **13**；`test_catalog_import.py` 写「19 条（8+11）」实测 **18**；`test_db.py` 写「6 条」实测 **7**。总数 46 是对的 | 用 `pytest --collect-only -q` 的输出抄数字，别手加；这条本身不影响代码，但它是「文档说的和跑出来的一样」这项纪律的信用成本 |
 
 ## 四、待确认（可能是设计取舍，请实现方回答）
