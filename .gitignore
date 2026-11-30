@@ -30,4 +30,5 @@ logs/
 Thumbs.db
 
 # 独立 worktree 目录（不入库）
+.worktrees/
 医疗项目-review/

@@ -8,22 +8,25 @@
 | 角色 | 工作目录 | 分支 | 允许的改动 |
 | --- | --- | --- | --- |
 | 实现方 | 仓库主目录（`医疗项目/`） | `main`（或 `feature/*`） | 全部代码与文档 |
-| 评审方 | `医疗项目-review/`（独立 worktree） | `review/*` | **只写评审报告**（`reviews/` 目录），不改实现代码 |
+| 评审方 | `.worktrees/评审/`（主仓库内的独立 worktree，已加入 .gitignore） | `review/*` | **只写评审报告**（`reviews/` 目录），不改实现代码 |
 
 > 评审方如需给出「建议改法」，一律写成评审报告里的**建议 + 示例 diff 片段**，由实现方决定是否采纳并落码。
 > 评审方**不得**修改 `src/`、`tests/`、`seed/` 下的任何文件，也不得提交到 `main`。
 
 ## 2. 建立 worktree（评审方一次即可）
 
+> 评审 worktree 放在主仓库内的 `.worktrees/评审/`，**必须**由根 `.gitignore` 忽略，
+> 否则 `git add -A` 会把嵌套的 git 仓库当成 embedded repository 提交进历史。
+
 ```powershell
 cd D:\桌面\AIagent_project\医疗项目
-git worktree add ..\医疗项目-review -b review/medgate-v1
+git worktree add .worktrees\评审 -b review/medgate-v1
 ```
 
 验证：
 
 ```powershell
-cd ..\医疗项目-review
+cd .worktrees\评审
 git branch --show-current     # 应输出 review/medgate-v1
 git status                   # 干净
 ```
