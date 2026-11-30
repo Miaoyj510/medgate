@@ -2,6 +2,10 @@
 # 合并后必须跑（CI 与 Linux/macOS 同源；Windows 上由 Git Bash 执行）
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
+
+# 统一 UTF-8：Windows 控制台默认 cp1252，中文输出会 UnicodeEncodeError
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
 cd "$root"
 
 # 选一个 >= 3.11 的解释器（Windows 上只有 python，Linux 上通常 python3）

@@ -18,6 +18,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "medgate" / "src"))
 
+# Windows 控制台默认 cp1252，打印中文会 UnicodeEncodeError；强制 UTF-8
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+
 from medgate import config, db  # noqa: E402
 from medgate.catalog import import_aliases, import_catalog, import_codes, resolve_version_key  # noqa: E402
 from medgate.models import CatalogEntry, CodeMapping  # noqa: E402

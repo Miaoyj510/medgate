@@ -1,6 +1,9 @@
 ﻿# 合并后必须跑：建环境 -> 装依赖 -> 静态检查 -> 全量用例 -> 目录导入冒烟
 # 需要 Python >= 3.11。可用 MEDGATE_PYTHON 指定解释器；pip 走标准配置（含 PIP_INDEX_URL 镜像）。
 $ErrorActionPreference = "Stop"
+# 统一 UTF-8：避免中文输出在非 UTF-8 控制台下报错
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 
