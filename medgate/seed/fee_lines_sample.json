@@ -1,0 +1,25 @@
+[
+  {
+    "line_ref": "L1",
+    "local_code": "XY0001",
+    "name": "阿莫西林胶囊",
+    "price": 0.35
+  },
+  {
+    "line_ref": "L2",
+    "local_code": "XY0002",
+    "name": "二甲双胍缓释片",
+    "price": 0.42
+  },
+  {
+    "line_ref": "L3",
+    "local_code": "XY9999",
+    "name": "院内新药（未映射）",
+    "price": 3.0
+  },
+  {
+    "line_ref": "L4",
+    "name": "无编码项目",
+    "price": 5.0
+  }
+]

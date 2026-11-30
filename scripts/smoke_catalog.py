@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -27,12 +28,15 @@ for _stream in (sys.stdout, sys.stderr):
             pass
 
 from medgate import config, db  # noqa: E402
+from medgate.coding import import_code_links, review_fee_lines  # noqa: E402
 from medgate.catalog import import_aliases, import_catalog, import_codes, resolve_version_key  # noqa: E402
 from medgate.models import CatalogEntry, CodeMapping  # noqa: E402
 
 SEED = ROOT / "medgate" / "seed" / "catalog_sample.csv"
 CODES = ROOT / "medgate" / "seed" / "codes_sample.csv"
 ALIASES = ROOT / "medgate" / "seed" / "catalog_aliases.csv"
+MAPPINGS = ROOT / "medgate" / "seed" / "mappings_sample.csv"
+FEE_LINES = ROOT / "medgate" / "seed" / "fee_lines_sample.json"
 EXPECTED = {
     "total_rows": 24,
     "inserted": 21,
@@ -41,6 +45,10 @@ EXPECTED = {
     "versions": {"NRDL-2024": 5, "NRDL-2025": 16},
     "codes_inserted": 11,
     "aliases_inserted": 6,
+    "mappings_inserted": 12,
+    "fee_covered": 2,
+    "fee_undetermined": 2,
+    "fee_backlog": 2,
 }
 
 
@@ -58,23 +66,7 @@ def main() -> int:
             report = import_catalog(SEED, session)
             code_report = import_codes(CODES, session)
             alias_report = import_aliases(ALIASES, session)
-
-        actual = {
-            "total_rows": report.total_rows,
-            "inserted": report.inserted,
-            "invalid": report.invalid,
-            "warnings": len(report.warnings),
-            "versions": report.by_version,
-            "codes_inserted": code_report.inserted,
-            "aliases_inserted": alias_report.inserted,
-        }
-        for key, expected in EXPECTED.items():
-            if actual[key] != expected:
-                failures.append(f"{key}: 期望 {expected}，实际 {actual[key]}")
-
-        error_fields = sorted({i.field for i in report.errors})
-        if error_fields != ["duplicate", "effective_to", "generic_name"]:
-            failures.append(f"异常字段集合不符：{error_fields}")
+            mapping_report = import_code_links(MAPPINGS, session)
 
         with db.session_scope() as session:
             if session.query(CatalogEntry).count() != EXPECTED["inserted"]:
@@ -94,6 +86,31 @@ def main() -> int:
                 failures.append("2023-06-01 无生效目录版本，应当被 HB-1 阻断")
             if key_new.code_version != "2026-01-01":
                 failures.append(f"编码版本解析异常：{key_new.code_version}")
+
+            # 费用侧编码核查：覆盖 / 未判定 / 待办池
+            fee_lines = json.loads(FEE_LINES.read_text(encoding="utf-8"))
+            fee_result = review_fee_lines(session, fee_lines, key_new)
+
+        actual = {
+            "total_rows": report.total_rows,
+            "inserted": report.inserted,
+            "invalid": report.invalid,
+            "warnings": len(report.warnings),
+            "versions": report.by_version,
+            "codes_inserted": code_report.inserted,
+            "aliases_inserted": alias_report.inserted,
+            "mappings_inserted": mapping_report.inserted,
+            "fee_covered": fee_result.coverage["covered_lines"],
+            "fee_undetermined": fee_result.coverage["undetermined_lines"],
+            "fee_backlog": len(fee_result.mapping_backlog),
+        }
+        for key_name, expected in EXPECTED.items():
+            if actual[key_name] != expected:
+                failures.append(f"{key_name}: 期望 {expected}，实际 {actual[key_name]}")
+
+        error_fields = sorted({i.field for i in report.errors})
+        if error_fields != ["duplicate", "effective_to", "generic_name"]:
+            failures.append(f"异常字段集合不符：{error_fields}")
     finally:
         db.dispose_engine()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -105,7 +122,9 @@ def main() -> int:
         return 1
     print(
         "冒烟通过：目录 24 行 → 入库 21 / 异常 3 / 警告 1；"
-        "编码 11 条；别名 6 条；版本键 2026-03-14→NRDL-2025、2025-12-31→NRDL-2024、2023-06-01 阻断。"
+        "编码 11 条；别名 6 条；映射 12 条；"
+        "费用编码核查 覆盖 2 / 未判定 2 / 待办 2；"
+        "版本键 2026-03-14→NRDL-2025、2025-12-31→NRDL-2024、2023-06-01 阻断。"
     )
     return 0
 

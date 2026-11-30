@@ -7,6 +7,15 @@
 """
 
 from .base import Base
+from .code_mapping import (
+    MAPPING_CONSUMABLE,
+    MAPPING_DIAGNOSIS,
+    MAPPING_DRUG,
+    MAPPING_SERVICE_ITEM,
+    CodeMappingLink,
+    DiagnosisMapping,
+    ServiceItemMapping,
+)
 from .coding import CODE_SYSTEMS, CodeMapping
 from .catalog import (
     MAX_LENGTHS,
@@ -19,6 +28,13 @@ from .catalog import (
 
 __all__ = [
     "Base",
+    "MAPPING_CONSUMABLE",
+    "MAPPING_DIAGNOSIS",
+    "MAPPING_DRUG",
+    "MAPPING_SERVICE_ITEM",
+    "CodeMappingLink",
+    "DiagnosisMapping",
+    "ServiceItemMapping",
     "CODE_SYSTEMS",
     "CodeMapping",
     "MAX_LENGTHS",

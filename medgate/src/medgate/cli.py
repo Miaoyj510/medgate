@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from sqlalchemy import case, func, select
 
@@ -82,6 +83,35 @@ def _cmd_resolve_version(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_import_mappings(args: argparse.Namespace) -> int:
+    from .coding import import_code_links
+
+    with session_scope() as session:
+        report = import_code_links(args.file, session)
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(report.to_text())
+    return 0 if report.ok else 1
+
+
+def _cmd_review_codes(args: argparse.Namespace) -> int:
+    """费用明细的编码有效性核查（增量 1.5）。"""
+    from .coding import review_fee_lines
+    from .catalog import resolve_version_key
+
+    lines = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    with session_scope() as session:
+        key = resolve_version_key(session, args.region, args.date)
+        if not key.resolved:
+            print(f"版本未唯一解析，已按 HB-1 阻断：{key.blocked_reason}", file=sys.stderr)
+            return 1
+        result = review_fee_lines(session, lines, key)
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    # 有未判定条目时以非零退出，便于脚本判断
+    return 0 if result.coverage.get("undetermined_lines", 0) == 0 else 1
+
+
 def _cmd_query_catalog(args: argparse.Namespace) -> int:
     """目录确定性查询（精确匹配 / 候选集 / 未判定原因）。"""
     from .catalog import query_catalog, resolve_version_key
@@ -145,6 +175,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--file", required=True)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=_cmd_import_codes)
+
+    p = sub.add_parser("import-mappings", help="导入院内码 ↔ 医保码映射")
+    p.add_argument("--file", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_import_mappings)
+
+    p = sub.add_parser("review-codes", help="费用明细编码有效性核查")
+    p.add_argument("--file", required=True, help="费用明细 JSON")
+    p.add_argument("--region", default="江西-南昌")
+    p.add_argument("--date", default="2026-03-14")
+    p.set_defaults(func=_cmd_review_codes)
 
     p = sub.add_parser("query-catalog", help="目录确定性查询")
     p.add_argument("--name", required=True, help="通用名 / 商品名 / 院内名")
