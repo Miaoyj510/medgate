@@ -100,7 +100,6 @@ def test_r4b1_price_lookup_is_consistent_across_two_paths(session):
         session, entry=entry, line_price=0.35, line_unit="片", line_spec="0.5g",
         version_triple=key.version_triple, price_version=key.price_version,
         region_codes=("南昌", "江西", "CN"), day=key.service_date,
-        catalog_version=key.catalog_version,
     )
     assert by_query.limit_price == "0.3000"
     assert str(by_price.limit_price) == "0.3000"

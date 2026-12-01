@@ -1,44 +1,123 @@
-"""用药安全核查（增量 1.8，闸门二）。
+"""用药安全核查（增量 1.8 / 1.9；第 5 轮评审修订版）。
 
 对应 PRD：
-  · FR-DRUG-01 覆盖三类判定：配伍禁忌、相互作用（含严重程度与机制）、剂量异常
+  · FR-DRUG-01 覆盖三类判定：配伍禁忌、药物相互作用（含严重程度与机制）、剂量异常
   · FR-DRUG-02 每条线索给出说明书字段级出处
   · FR-DRUG-03 适应症越界须双向差异说明
   · FR-DRUG-04 高警示品种须显著提示黑框警告
+  · FR-DRUG-05 严重程度分级采用数据自带分级 + 管理策略
   · FR-DRUG-06 适应症只能给**候选线索**，结论由药师下
 
+第 5 轮评审指出的根因，这一版逐条改掉：
+
+  R5-B1 配伍禁忌**没有未判定态**。"没有命中"其实是四件事：没有过敏史 /
+          说明书没登记过敏原关键词 / 关键词与禁忌文本不一致 / 真的没冲突。
+          前三件是数据缺失，不是结论。现在是四态
+          （hit / ok / no_allergy_data / no_keywords），后两态不算已核完。
+  R5-B2 说明书查找"取第一条"。现在：候选确定（同名同剂型同规格同日命中多版
+          → 版本歧义 → 未判定）；规格给不出精确匹配**不再回落**到别的规格；
+          未给规格而多规格 → 未判定。
+  R5-B3 说明书没有剂型列 → 已加 `dosage_form` 并纳入唯一键。
+  R5-B4 剂量语义未定义。现在处方显式带 `dose_basis`（single / daily）与
+          `frequency`，缺 `dose_basis` 判未判定（不猜）；单次 × 频次 = 日总量。
+  R5-B5 闸门二不走名称归一 → 现在先用别名表把院内名/商品名归一到通用名
+          （PRD 9.4 允许跨闸门交换"药品成分标识"，不传语义）。
+  R5-Q2 单位别名归一（MG / 毫克 → mg）归到零风险那一侧；真正的换算
+          （g ↔ mg、支 ↔ 盒）仍然拒绝，判未判定。
+  R5-Q5 覆盖率口径改成"**参与判定的判定线都有结论**"，并给出每条判定线的矩阵。
+  R5-S1 补 `governance_backlog`（说明书缺失 / 版本歧义 / 规格未覆盖 /
+          名称归一不唯一 / 单位不可比 / 适应症要素未登记）。
+  R5-S2 线索分组：违规 / 提示 / 候选分开计数，"有线索处方数"不再被
+          黑框警告这类提示稀释。
+  R5-S3 每张处方有 `rx_ref`，线索带主体键，跨闸门可对齐。
+  R5-Q1 说明书缺失是**数据缺口**，只进治理待办与覆盖率原因，不进临床线索。
+
 纪律：
-  · **说明书缺失 = 未判定**，不是"没发现问题"（与 1.6/1.7 同一口径）；
-  · **适应症越界只出候选线索**，不判定成立（处方由医师开具）；
+  · **说明书缺失 = 未判定**，不是"没发现问题"；
+  · **适应症越界只出候选线索**，不判定成立；
   · 黑框警告是**提示**，不是违规结论；
-  · 剂量比较要求单位可比，单位不同一律未判定（不做折算）。
+  · 单位不可比 / 口径不明 = 未判定，不猜。
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
-from datetime import date
 from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ..catalog.query import resolve_alias
 from ..catalog.version import VersionKey, assert_resolved
-from ..cost.codes import (
+from ..common.time import valid_at
+from ..codes import (
     DRUG_BOXED_WARNING,
     DRUG_CONTRAINDICATION,
     DRUG_DOSE,
     DRUG_INDICATION,
-    DRUG_LABEL_MISSING,
+    GROUP_ADVISORY,
+    GROUP_CANDIDATE,
+    GROUP_VIOLATION,
+    GOV_ELEMENT_UNREGISTERED,
+    GOV_KEYWORDS_MISSING,
+    GOV_LABEL_AMBIGUOUS,
+    GOV_LABEL_MISSING,
+    GOV_LABEL_SPEC,
+    GOV_NAME_AMBIGUOUS,
+    GOV_UNIT_INCOMPARABLE,
     RULE_BOXED_WARNING,
     RULE_CONTRAINDICATION,
     RULE_DOSE,
     RULE_INDICATION,
-    RULE_LABEL_MISSING,
+    SUBJECT_PRESCRIPTION,
 )
-from ..cost.scope import case_elements, match_elements
+from ..elements import ElementIndex, case_elements, load_index, match_elements, split_terms
 from ..models import DrugLabel
+from .ddi import evaluate_ddi
+from .units import units_comparable
+
+# ---- 判定线状态 ----
+LABEL_OK = "ok"
+LABEL_MISSING = "missing"
+LABEL_NAME_UNRESOLVED = "name_unresolved"
+LABEL_FORM_AMBIGUOUS = "form_ambiguous"
+LABEL_SPEC_UNMATCHED = "spec_unmatched"
+LABEL_VERSION_AMBIGUOUS = "version_ambiguous"
+
+CONTRA_HIT = "hit"
+CONTRA_OK = "ok"
+CONTRA_NO_ALLERGY_DATA = "no_allergy_data"
+CONTRA_NO_KEYWORDS = "no_keywords"
+
+DOSE_OK = "ok"
+DOSE_OVER = "over"
+DOSE_UNKNOWN = "unknown"
+
+IND_MATCHED = "matched"
+IND_CANDIDATE = "candidate"
+IND_UNKNOWN = "unknown"
+
+DOSE_BASIS_DAILY = "daily"
+DOSE_BASIS_SINGLE = "single"
+
+CHECK_LINES = ("label", "contraindication", "dose", "indication")
+
+_SENTENCE_SPLIT = re.compile(r"[。；;\n]+")
+
+
+@dataclass(frozen=True)
+class LabelLookup:
+    """说明书查找结果。"""
+
+    state: str
+    label: DrugLabel | None = None
+    generic_name: str | None = None
+    dosage_form: str | None = None
+    spec: str | None = None
+    reason: str | None = None
+    governance: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -49,6 +128,7 @@ class DrugReviewResult:
     clues: tuple[dict[str, Any], ...] = ()
     coverage: dict[str, Any] = field(default_factory=dict)
     governance_backlog: tuple[dict[str, Any], ...] = ()
+    ddi: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -56,34 +136,8 @@ class DrugReviewResult:
             "clues": list(self.clues),
             "coverage": self.coverage,
             "governance_backlog": list(self.governance_backlog),
+            "ddi": self.ddi,
         }
-
-
-def _valid_at(day: date, start: date | None, end: date | None) -> bool:
-    if start is not None and day < start:
-        return False
-    if end is not None and day > end:
-        return False
-    return True
-
-
-def _split(value: str | None) -> list[str]:
-    if not value:
-        return []
-    return [p.strip() for p in str(value).replace("，", ",").split(",") if p.strip()]
-
-
-def find_label(session: Session, name: str, spec: str | None, day: date) -> DrugLabel | None:
-    """查生效中的说明书（按通用名 + 规格 + 生效区间）。"""
-    rows = session.scalars(
-        select(DrugLabel).where(DrugLabel.generic_name == name)
-    ).all()
-    valid = [r for r in rows if _valid_at(day, r.effective_from, r.effective_to)]
-    if spec:
-        exact = [r for r in valid if r.spec == spec]
-        if exact:
-            return exact[0]
-    return valid[0] if valid else None
 
 
 def _to_decimal(value: Any) -> Decimal | None:
@@ -95,6 +149,157 @@ def _to_decimal(value: Any) -> Decimal | None:
         return None
 
 
+def _quote(text: str | None, keywords: tuple[str, ...], fallback: int = 200) -> str:
+    """按关键词定位句子截取原文片段（R5-S4）。
+
+    此前一律 `text[:200]`，"每日最大剂量"这句话是否落在前 200 字里全凭运气。
+    """
+    if not text:
+        return ""
+    sentences = [s.strip() for s in _SENTENCE_SPLIT.split(text) if s.strip()]
+    for sentence in sentences:
+        if any(keyword in sentence for keyword in keywords):
+            return sentence[:300]
+    return text[:fallback]
+
+
+def _gov(category: str, subject: str, reason: str, hint: str, **extra: Any) -> dict[str, Any]:
+    item = {"category": category, "subject": subject, "reason": reason, "hint": hint}
+    item.update(extra)
+    return item
+
+
+def lookup_label(
+    session: Session,
+    name: str,
+    spec: str | None,
+    dosage_form: str | None,
+    day,
+) -> LabelLookup:
+    """查找生效中的说明书（确定性选取，不静默取第一条）。"""
+    name = (name or "").strip()
+    if not name:
+        return LabelLookup(state=LABEL_MISSING, reason="处方未提供药品名称")
+
+    generic = name
+    form = (dosage_form or "").strip() or None
+    eff_spec = (spec or "").strip() or None
+
+    direct = session.scalars(
+        select(DrugLabel).where(DrugLabel.generic_name == name)
+    ).all()
+    if not direct:
+        # 名称归一（R5-B5）：院内名/商品名 → 通用名 + 剂型 + 规格
+        alias_name, alias_form, alias_spec, alias_rows = resolve_alias(session, name)
+        if alias_rows and alias_name is None:
+            return LabelLookup(
+                state=LABEL_NAME_UNRESOLVED,
+                reason=f"名称「{name}」可归一到多个药品，需人工确认",
+                governance=(_gov(
+                    GOV_NAME_AMBIGUOUS, name,
+                    f"名称「{name}」命中 {len(alias_rows)} 条别名，无法唯一归一",
+                    "在别名表中指定唯一主用别名，或补录该药名的别名",
+                ),),
+            )
+        if alias_name:
+            generic = alias_name
+            form = form or (alias_form or None)
+            eff_spec = eff_spec or (alias_spec or None)
+
+    candidates = [
+        row for row in session.scalars(
+            select(DrugLabel).where(DrugLabel.generic_name == generic)
+        ).all()
+        if valid_at(day, row.effective_from, row.effective_to)
+    ]
+    if not candidates:
+        return LabelLookup(
+            state=LABEL_MISSING, generic_name=generic,
+            reason=f"未找到「{generic}」在 {day.isoformat()} 生效的说明书",
+            governance=(_gov(
+                GOV_LABEL_MISSING, generic,
+                f"说明书库中「{generic}」在 {day.isoformat()} 没有生效记录",
+                "补录该品种说明书（需含剂型、规格、版本与生效期）",
+            ),),
+        )
+
+    if form:
+        by_form = [row for row in candidates if row.dosage_form == form]
+        if not by_form:
+            return LabelLookup(
+                state=LABEL_MISSING, generic_name=generic, dosage_form=form,
+                reason=f"未找到剂型为「{form}」的生效说明书",
+                governance=(_gov(
+                    GOV_LABEL_MISSING, f"{generic}/{form}",
+                    f"说明书库中「{generic}」没有剂型「{form}」的生效记录",
+                    "补录该剂型的说明书，或核对处方剂型",
+                ),),
+            )
+        candidates = by_form
+    else:
+        forms = {row.dosage_form for row in candidates}
+        if len(forms) > 1:
+            return LabelLookup(
+                state=LABEL_FORM_AMBIGUOUS, generic_name=generic,
+                reason=f"「{generic}」存在多个剂型的说明书（{'/'.join(sorted(forms))}），"
+                       "处方未给剂型，无法确定适用说明书",
+                governance=(_gov(
+                    GOV_NAME_AMBIGUOUS, generic,
+                    f"「{generic}」存在多个剂型的说明书，处方未给剂型",
+                    "在处方中补齐剂型",
+                ),),
+            )
+
+    if eff_spec:
+        by_spec = [row for row in candidates if row.spec == eff_spec]
+        if not by_spec:
+            available = sorted({row.spec for row in candidates})
+            return LabelLookup(
+                state=LABEL_SPEC_UNMATCHED, generic_name=generic,
+                dosage_form=form or candidates[0].dosage_form, spec=eff_spec,
+                reason=f"说明书规格「{eff_spec}」未登记（该品种现有规格：{'/'.join(available)}）",
+                governance=(_gov(
+                    GOV_LABEL_SPEC, f"{generic}/{eff_spec}",
+                    f"处方规格「{eff_spec}」在说明书中不存在",
+                    "核对处方规格；确需该规格请补录对应说明书",
+                ),),
+            )
+        candidates = by_spec
+    else:
+        specs = {row.spec for row in candidates}
+        if len(specs) > 1:
+            return LabelLookup(
+                state=LABEL_SPEC_UNMATCHED, generic_name=generic,
+                dosage_form=form or candidates[0].dosage_form,
+                reason=f"处方未给规格，且「{generic}」存在多个规格的说明书"
+                       f"（{'/'.join(sorted(specs))}），无法确定适用说明书",
+                governance=(_gov(
+                    GOV_LABEL_SPEC, generic,
+                    f"「{generic}」存在多个规格的说明书，处方未给规格",
+                    "在处方中补齐规格",
+                ),),
+            )
+
+    if len(candidates) > 1:
+        versions = sorted(row.version for row in candidates)
+        return LabelLookup(
+            state=LABEL_VERSION_AMBIGUOUS, generic_name=generic,
+            dosage_form=candidates[0].dosage_form, spec=candidates[0].spec,
+            reason=f"同一日命中多个说明书版本（{'/'.join(versions)}），无法确定适用版本",
+            governance=(_gov(
+                GOV_LABEL_AMBIGUOUS, generic,
+                f"「{generic}」在 {day.isoformat()} 有 {len(candidates)} 个生效版本",
+                "修正说明书生效区间，避免区间重叠",
+            ),),
+        )
+
+    label = candidates[0]
+    return LabelLookup(
+        state=LABEL_OK, label=label, generic_name=generic,
+        dosage_form=label.dosage_form, spec=label.spec,
+    )
+
+
 def evaluate_prescription(
     session: Session,
     prescription: dict[str, Any],
@@ -102,8 +307,10 @@ def evaluate_prescription(
     *,
     allergies: list[str] | None = None,
     diagnoses: list[dict[str, Any]] | None = None,
+    index: ElementIndex | None = None,
+    rx_ref: str | None = None,
 ) -> dict[str, Any]:
-    """核查单条处方：禁忌 / 剂量 / 黑框警告 / 适应症候选 / 说明书缺失。"""
+    """核查单张处方：禁忌 / 剂量 / 黑框警告 / 适应症候选 / 说明书缺失。"""
     day = version_key.service_date
     triple = version_key.version_triple
     allergies = allergies or []
@@ -111,85 +318,176 @@ def evaluate_prescription(
 
     name = str(prescription.get("name") or "").strip()
     spec = str(prescription.get("spec") or "").strip() or None
+    dosage_form = str(prescription.get("dosage_form") or "").strip() or None
     dose = _to_decimal(prescription.get("dose"))
     dose_unit = str(prescription.get("dose_unit") or "").strip() or None
+    dose_basis = str(prescription.get("dose_basis") or "").strip().lower() or None
+    frequency = _to_decimal(prescription.get("frequency"))
 
     clues: list[dict[str, Any]] = []
     reasons: list[str] = []
+    governance: list[dict[str, Any]] = []
     states: dict[str, str] = {}
 
-    label = find_label(session, name, spec, day)
-    if label is None:
-        states["label"] = "missing"
-        reasons.append("说明书缺失或不在生效期内")
-        clues.append({
-            "category": DRUG_LABEL_MISSING,
-            "rule_code": RULE_LABEL_MISSING,
-            "quote": f"未找到「{name}」在 {day.isoformat()} 生效的说明书，用药安全判定无法完成",
-            "source_ref": "drug_label（说明书库）",
-            "version_triple": triple,
-            "confidence": 0.4,
-            "undetermined_reason": "说明书缺失，未判定",
-            "detail": {"name": name, "spec": spec},
-        })
+    lookup = lookup_label(session, name, spec, dosage_form, day)
+    states["label"] = lookup.state
+    if lookup.state != LABEL_OK:
+        if lookup.reason:
+            reasons.append(lookup.reason)
+        governance.extend(lookup.governance)
         return {
-            "name": name, "spec": spec, "states": states, "clues": clues,
-            "undetermined_reasons": reasons, "covered": False,
+            "rx_ref": rx_ref,
+            "name": name,
+            "spec": spec,
+            "dosage_form": dosage_form,
+            "generic_name": lookup.generic_name,
+            "states": states,
+            "clues": clues,
+            "undetermined_reasons": reasons,
+            "governance": governance,
+            "covered": False,
+            "check_matrix": {
+                "label": False,
+                "contraindication": False,
+                "dose": False,
+                "indication": False,
+            },
         }
-    states["label"] = "ok"
+    label = lookup.label
+    assert label is not None
 
-    # --- 配伍禁忌：过敏史命中说明书过敏原关键词 ---
-    keywords = _split(label.allergen_keywords)
+    # --- 配伍禁忌：四态（R5-B1）---
+    keywords = split_terms(label.allergen_keywords)
     contra_text = label.contraindication_text or ""
-    hit_allergens = [
-        kw for kw in keywords
-        if any(kw in a for a in allergies) and kw and kw in contra_text
-    ]
-    if hit_allergens:
-        states["contraindication"] = "hit"
-        clues.append({
-            "category": DRUG_CONTRAINDICATION,
-            "rule_code": RULE_CONTRAINDICATION,
-            "quote": contra_text[:200],
-            "source_ref": f"drug_label.contraindications（说明书 {label.version}）",
-            "version_triple": triple,
-            "confidence": 0.9,
-            "undetermined_reason": None,
-            "detail": {"name": name, "allergens": hit_allergens,
-                       "label_version": label.version, "field": "contraindications"},
-        })
+    if not allergies:
+        states["contraindication"] = CONTRA_NO_ALLERGY_DATA
+        reasons.append("未提供过敏史，配伍禁忌未判定（没有数据不等于无禁忌）")
+    elif not keywords:
+        states["contraindication"] = CONTRA_NO_KEYWORDS
+        reasons.append("说明书未登记过敏原关键词，配伍禁忌未判定")
+        governance.append(_gov(
+            GOV_KEYWORDS_MISSING, lookup.generic_name or name,
+            f"说明书 {label.version} 的过敏原关键词列为空，无法做配伍禁忌判定",
+            "补录该品种的过敏原关键词",
+        ))
     else:
-        states["contraindication"] = "ok"
+        hit_allergens = [kw for kw in keywords if any(kw in a for a in allergies)]
+        if hit_allergens:
+            states["contraindication"] = CONTRA_HIT
+            in_text = [kw for kw in hit_allergens if kw in contra_text]
+            if not in_text:
+                governance.append(_gov(
+                    GOV_KEYWORDS_MISSING, lookup.generic_name or name,
+                    f"过敏原关键词 {'/'.join(hit_allergens)} 未出现在禁忌原文中，"
+                    "说明书字段之间不自洽",
+                    "核对说明书关键词与禁忌原文",
+                ))
+            clues.append({
+                "category": DRUG_CONTRAINDICATION,
+                "rule_code": RULE_CONTRAINDICATION,
+                "group": GROUP_VIOLATION,
+                "subject_type": SUBJECT_PRESCRIPTION,
+                "subject_ref": rx_ref,
+                "quote": _quote(contra_text, ("禁用于", "禁用", "不得")) or contra_text[:200],
+                "source_ref": f"drug_label.contraindications（说明书 {label.version}）",
+                "version_triple": triple,
+                "confidence": 0.9,
+                "undetermined_reason": None,
+                "detail": {
+                    "name": name,
+                    "generic_name": lookup.generic_name,
+                    "spec": lookup.spec,
+                    "dosage_form": lookup.dosage_form,
+                    "allergens": hit_allergens,
+                    "label_version": label.version,
+                    "field": "contraindications",
+                },
+            })
+        else:
+            states["contraindication"] = CONTRA_OK
 
-    # --- 剂量异常：单位可比才比 ---
+    # --- 剂量异常：口径必须明确、单位必须可比（R5-B4 / R5-Q2）---
+    states["dose"] = DOSE_UNKNOWN
     if dose is None:
-        states["dose"] = "unknown"
-        reasons.append("处方缺少剂量")
-    elif label.max_dose_per_day is None:
-        states["dose"] = "unknown"
-        reasons.append("说明书未登记每日最大剂量")
+        reasons.append("处方缺少剂量，剂量未判定")
+    elif dose_basis not in (DOSE_BASIS_DAILY, DOSE_BASIS_SINGLE):
+        reasons.append("处方未标注剂量口径（single 单次 / daily 日总量），剂量未判定（不猜）")
     elif not dose_unit or not label.dose_unit:
-        states["dose"] = "unknown"
-        reasons.append("剂量单位缺失，无法比较")
-    elif dose_unit != label.dose_unit:
-        states["dose"] = "unknown"
-        reasons.append(f"剂量单位不可比（处方 {dose_unit}，说明书 {label.dose_unit}）")
-    elif dose > label.max_dose_per_day:
-        states["dose"] = "over"
-        clues.append({
-            "category": DRUG_DOSE,
-            "rule_code": RULE_DOSE,
-            "quote": (label.dosage_text or "")[:200],
-            "source_ref": f"drug_label.dosage_and_administration（说明书 {label.version}）",
-            "version_triple": triple,
-            "confidence": 0.95,
-            "undetermined_reason": None,
-            "detail": {"name": name, "dose": str(dose), "unit": dose_unit,
-                       "max_dose_per_day": str(label.max_dose_per_day),
-                       "label_version": label.version, "field": "dosage_and_administration"},
-        })
+        reasons.append("剂量单位缺失，无法比较，剂量未判定")
+    elif not units_comparable(dose_unit, label.dose_unit):
+        reasons.append(
+            f"剂量单位不可比（处方 {dose_unit}，说明书 {label.dose_unit}），剂量未判定"
+        )
+        governance.append(_gov(
+            GOV_UNIT_INCOMPARABLE, f"{lookup.generic_name}/{lookup.spec}",
+            f"处方单位「{dose_unit}」与说明书单位「{label.dose_unit}」不可比",
+            "统一为同一单位口径（别名可自动归一；换算需临床药师定规则）",
+        ))
     else:
-        states["dose"] = "ok"
+        std_unit = label.dose_unit or ""
+        compare_value: Decimal | None = None
+        limit: Decimal | None = None
+        compare_basis = ""
+        if dose_basis == DOSE_BASIS_DAILY:
+            compare_value = dose
+            limit = label.max_dose_per_day
+            compare_basis = "日总量"
+        else:
+            daily_total = dose * frequency if frequency else None
+            if daily_total is not None and label.max_dose_per_day is not None:
+                compare_value = daily_total
+                limit = label.max_dose_per_day
+                compare_basis = f"单次 {dose}{std_unit} × {frequency} 次/日 = 日总量"
+            elif label.max_dose_per_single is not None:
+                compare_value = dose
+                limit = label.max_dose_per_single
+                compare_basis = "单次剂量"
+            else:
+                reasons.append(
+                    "处方为单次剂量，但说明书未登记单次最大剂量、处方也未给频次，无法换算日总量"
+                )
+        if compare_value is not None and limit is not None:
+            if compare_value > limit:
+                states["dose"] = DOSE_OVER
+                clues.append({
+                    "category": DRUG_DOSE,
+                    "rule_code": RULE_DOSE,
+                    "group": GROUP_VIOLATION,
+                    "subject_type": SUBJECT_PRESCRIPTION,
+                    "subject_ref": rx_ref,
+                    "quote": _quote(
+                        label.dosage_text,
+                        ("每日最大", "最大", "不超过", "不得", "一日", "次"),
+                    ) or (label.dosage_text or "")[:200],
+                    "source_ref": (
+                        f"drug_label.dosage_and_administration（说明书 {label.version}）"
+                    ),
+                    "version_triple": triple,
+                    "confidence": 0.95,
+                    "undetermined_reason": None,
+                    "detail": {
+                        "name": name,
+                        "generic_name": lookup.generic_name,
+                        "spec": lookup.spec,
+                        "dosage_form": lookup.dosage_form,
+                        "dose": str(dose),
+                        "dose_unit": dose_unit,
+                        "dose_basis": dose_basis,
+                        "frequency": str(frequency) if frequency else None,
+                        "compare_basis": compare_basis,
+                        "compare_value": str(compare_value),
+                        "limit": str(limit),
+                        "label_version": label.version,
+                        "field": "dosage_and_administration",
+                    },
+                })
+            else:
+                states["dose"] = DOSE_OK
+        elif compare_value is None and limit is None:
+            if dose_basis == DOSE_BASIS_DAILY:
+                reasons.append("说明书未登记每日最大剂量，剂量未判定")
+            else:
+                reasons.append("说明书未登记单次最大剂量，剂量未判定")
 
     # --- 黑框警告：提示，不是违规结论 ---
     if label.boxed_warning:
@@ -197,57 +495,102 @@ def evaluate_prescription(
         clues.append({
             "category": DRUG_BOXED_WARNING,
             "rule_code": RULE_BOXED_WARNING,
-            "quote": label.boxed_warning[:200],
+            "group": GROUP_ADVISORY,
+            "subject_type": SUBJECT_PRESCRIPTION,
+            "subject_ref": rx_ref,
+            "quote": _quote(label.boxed_warning, ("警告", "警示", "黑框")) or label.boxed_warning[:200],
             "source_ref": f"drug_label.boxed_warning（说明书 {label.version}）",
             "version_triple": triple,
             "confidence": 0.8,
             "undetermined_reason": None,
-            "detail": {"name": name, "label_version": label.version, "field": "boxed_warning"},
+            "detail": {
+                "name": name,
+                "generic_name": lookup.generic_name,
+                "spec": lookup.spec,
+                "dosage_form": lookup.dosage_form,
+                "label_version": label.version,
+                "field": "boxed_warning",
+            },
         })
 
     # --- 适应症候选越界：只出候选线索 ---
-    indication_elements = _split(label.indication_elements)
-    if indication_elements:
-        from ..cost.scope import load_elements
-
-        elements = load_elements(session, day)
-        required = match_elements("、".join(indication_elements), elements)
-        case_codes, details, resolvable, ambiguous = case_elements(session, diagnoses, day)
-        if ambiguous or not resolvable:
-            states["indication"] = "unknown"
-            reasons.append("病例诊断要素无法解析，适应症未判定")
-        else:
-            required_codes = {el.code for el in required}
-            hit = required_codes & case_codes
-            if hit:
-                states["indication"] = "matched"
-            else:
-                states["indication"] = "candidate"
-                clues.append({
-                    "category": DRUG_INDICATION,
-                    "rule_code": RULE_INDICATION,
-                    "quote": (label.indication_text or "")[:200],
-                    "source_ref": f"drug_label.indications_and_usage（说明书 {label.version}）",
-                    "version_triple": triple,
-                    "confidence": 0.5,
-                    "undetermined_reason": "适应症相关性需人工判定（候选线索，不作结论）",
-                    "detail": {
-                        "name": name,
-                        "required_elements": sorted(required_codes),
-                        "case_elements": sorted(case_codes),
-                        "diagnosis_mapping": details,
-                        "label_version": label.version,
-                        "field": "indications_and_usage",
-                    },
-                })
+    indication_elements = split_terms(label.indication_elements)
+    if not indication_elements:
+        states["indication"] = IND_UNKNOWN
+        reasons.append("说明书未登记适应症要素，适应症未判定")
+        governance.append(_gov(
+            GOV_ELEMENT_UNREGISTERED, lookup.generic_name or name,
+            f"说明书 {label.version} 未登记适应症要素，无法做适应症比对",
+            "补录该品种的适应症要素（须在要素词典中已登记）",
+        ))
     else:
-        states["indication"] = "unknown"
-        reasons.append("说明书未登记适应症要素")
+        idx = index if index is not None else load_index(session, day)
+        required = match_elements("、".join(indication_elements), list(idx.elements))
+        if not required:
+            states["indication"] = IND_UNKNOWN
+            reasons.append("适应症要素未登记进要素词典，适应症未判定")
+            governance.append(_gov(
+                GOV_ELEMENT_UNREGISTERED, lookup.generic_name or name,
+                f"适应症要素 {'/'.join(indication_elements)} 不在要素词典中",
+                "在要素词典中补录该适应症要素",
+            ))
+        else:
+            case = case_elements(session, diagnoses, day, index=idx)
+            if case.ambiguous or not case.resolvable:
+                states["indication"] = IND_UNKNOWN
+                reasons.append("病例诊断要素无法解析，适应症未判定")
+            else:
+                required_codes = {el.code for el in required}
+                hit = required_codes & set(case.codes)
+                if hit:
+                    states["indication"] = IND_MATCHED
+                else:
+                    states["indication"] = IND_CANDIDATE
+                    clues.append({
+                        "category": DRUG_INDICATION,
+                        "rule_code": RULE_INDICATION,
+                        "group": GROUP_CANDIDATE,
+                        "subject_type": SUBJECT_PRESCRIPTION,
+                        "subject_ref": rx_ref,
+                        "quote": _quote(label.indication_text, ("用于", "适应症")) or (label.indication_text or "")[:200],
+                        "source_ref": (
+                            f"drug_label.indications_and_usage（说明书 {label.version}）"
+                        ),
+                        "version_triple": triple,
+                        "confidence": 0.5,
+                        "undetermined_reason": "适应症相关性需人工判定（候选线索，不作结论）",
+                        "detail": {
+                            "name": name,
+                            "generic_name": lookup.generic_name,
+                            "spec": lookup.spec,
+                            "dosage_form": lookup.dosage_form,
+                            "required_elements": sorted(required_codes),
+                            "required_names": [el.name for el in required],
+                            "case_elements": sorted(case.codes),
+                            "diagnosis_mapping": list(case.details),
+                            "label_version": label.version,
+                            "field": "indications_and_usage",
+                        },
+                    })
 
-    covered = states.get("label") == "ok" and states.get("dose") in {"ok", "over"}
+    determined = {
+        "label": states.get("label") == LABEL_OK,
+        "contraindication": states.get("contraindication") in (CONTRA_HIT, CONTRA_OK),
+        "dose": states.get("dose") in (DOSE_OK, DOSE_OVER),
+        "indication": states.get("indication") in (IND_MATCHED, IND_CANDIDATE),
+    }
     return {
-        "name": name, "spec": spec, "states": states, "clues": clues,
-        "undetermined_reasons": reasons, "covered": covered,
+        "rx_ref": rx_ref,
+        "name": name,
+        "spec": spec,
+        "dosage_form": dosage_form,
+        "generic_name": lookup.generic_name,
+        "states": states,
+        "clues": clues,
+        "undetermined_reasons": reasons,
+        "governance": governance,
+        "covered": all(determined.values()),
+        "check_matrix": determined,
     }
 
 
@@ -259,22 +602,37 @@ def review_prescriptions(
     allergies: list[str] | None = None,
     diagnoses: list[dict[str, Any]] | None = None,
 ) -> DrugReviewResult:
-    """对一批处方执行用药侧核查（闸门二）。"""
+    """对一批处方执行用药侧核查（闸门二），含两两相互作用（1.9）。"""
     assert_resolved(version_key)
+    day = version_key.service_date
+    index = load_index(session, day)
+
     results: list[dict[str, Any]] = []
     all_clues: list[dict[str, Any]] = []
+    governance: list[dict[str, Any]] = []
     reasons: dict[str, int] = {}
     covered = 0
     clued = 0
     clean = 0
+    check_counts: dict[str, dict[str, int]] = {
+        line: {"determined": 0, "undetermined": 0} for line in CHECK_LINES
+    }
+    group_prescriptions = {GROUP_VIOLATION: 0, GROUP_ADVISORY: 0, GROUP_CANDIDATE: 0}
 
-    for prescription in prescriptions:
+    for position, prescription in enumerate(prescriptions, start=1):
+        rx_ref = str(prescription.get("rx_ref") or f"RX{position}")
         item = evaluate_prescription(
             session, prescription, version_key,
-            allergies=allergies, diagnoses=diagnoses,
+            allergies=allergies, diagnoses=diagnoses, index=index, rx_ref=rx_ref,
         )
         results.append(item)
         all_clues.extend(item["clues"])
+        governance.extend(item["governance"])
+        for line in CHECK_LINES:
+            if item["check_matrix"].get(line):
+                check_counts[line]["determined"] += 1
+            else:
+                check_counts[line]["undetermined"] += 1
         if item["covered"]:
             covered += 1
             if item["clues"]:
@@ -284,6 +642,22 @@ def review_prescriptions(
         else:
             for reason in item["undetermined_reasons"] or ["未判定"]:
                 reasons[reason] = reasons.get(reason, 0) + 1
+        seen_groups = {clue.get("group") for clue in item["clues"]}
+        for group in seen_groups:
+            if group in group_prescriptions:
+                group_prescriptions[group] += 1
+
+    # --- 两两相互作用（增量 1.9）---
+    resolved = [
+        (item["rx_ref"], item.get("generic_name") or item["name"])
+        for item in results
+        if item.get("generic_name") or item["name"]
+    ]
+    ddi = evaluate_ddi(session, resolved, version_key)
+    all_clues.extend(ddi["clues"])
+    governance.extend(ddi["governance_backlog"])
+    for reason in ddi["reasons"]:
+        reasons[reason] = reasons.get(reason, 0) + ddi["reasons"][reason]
 
     total = len(prescriptions)
     coverage = {
@@ -294,9 +668,20 @@ def review_prescriptions(
         "undetermined_prescriptions": total - covered,
         "reasons": reasons,
         "clue_count": len(all_clues),
+        "violation_clues": sum(1 for c in all_clues if c.get("group") == GROUP_VIOLATION),
+        "advisory_clues": sum(1 for c in all_clues if c.get("group") == GROUP_ADVISORY),
+        "candidate_clues": sum(1 for c in all_clues if c.get("group") == GROUP_CANDIDATE),
+        "violation_prescriptions": group_prescriptions[GROUP_VIOLATION],
+        "advisory_prescriptions": group_prescriptions[GROUP_ADVISORY],
+        "candidate_prescriptions": group_prescriptions[GROUP_CANDIDATE],
+        "check_matrix": check_counts,
+        "ddi_pairs_total": ddi["pairs_total"],
+        "ddi_pairs_checked": ddi["pairs_checked"],
     }
     return DrugReviewResult(
         prescriptions=tuple(results),
         clues=tuple(all_clues),
         coverage=coverage,
+        governance_backlog=tuple(governance),
+        ddi=ddi,
     )

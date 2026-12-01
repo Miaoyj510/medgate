@@ -3,14 +3,18 @@
 把四块能力串成一次费用侧核对，产出统一的线索集、覆盖率与两类待办池。
 双闸门并行与跨闸门冲突检测属编排运行时（增量 1.10），本模块只做闸门一内部。
 
-第 4 轮评审修订：
+历次评审修订：
   · **补上「目录不符」线索**（R4-B7）：目录未精确命中时只进覆盖率计数、不出线索，
     等于"费用明细根本没核到"却看不出来；现在出线索并带候选集。
   · **覆盖率拆成三栏**（R4-Q1）：`covered` 容易被读成"核过且没问题"，
     现在同时给出「已核完且无线索 / 已核完但有线索 / 未判定」。
-  · **数据治理待办**（R4-Q4 / R4-S4）：单位或规格不可比本质是数据治理问题，
+  · **数据治理待办**（R4-Q4）：单位或规格不可比本质是数据治理问题，
     只体现在覆盖率计数里治理侧看不到积压；现在单列 governance_backlog。
-  · **每条明细带未判定原因**（R4-S4），不再只有聚合计数。
+  · **状态比较一律用常量**（R5-S8）：此前用 "unknown" / "compliant" 等
+    字符串字面量比较，与 `SCOPE_*` / `PRICE_*` 常量各说各话。
+  · **线索带主体键与分组**（R5-S3 / R5-S2 / R5-Q4）：每条线索标注
+    `subject_type` / `subject_ref`（费用明细号）与 `group`，
+    编排层据此做跨闸门合并，提示类不与违规类混计。
 """
 
 from __future__ import annotations
@@ -23,9 +27,31 @@ from sqlalchemy.orm import Session
 from ..catalog.query import MATCH_CANDIDATE, MATCH_EXACT, PURPOSE_EXISTENCE, query_catalog
 from ..catalog.version import VersionKey, assert_resolved, canonical_region_codes
 from ..coding.review import review_fee_lines
-from .codes import CATALOG_CANDIDATE, CATALOG_NOT_FOUND, RULE_CATALOG
-from .price import PRICE_UNIT_MISMATCH, PRICE_SPEC_MISMATCH, evaluate_price
-from .scope import SCOPE_MATCHED, SCOPE_NOT_MATCHED, SCOPE_NOT_RESTRICTED, evaluate_scope
+from ..codes import (
+    CATEGORY_GROUP,
+    CATALOG_CANDIDATE,
+    CATALOG_NOT_FOUND,
+    GROUP_ADVISORY,
+    GROUP_CANDIDATE,
+    GROUP_VIOLATION,
+    RULE_CATALOG,
+    SUBJECT_FEE_LINE,
+)
+from .price import (
+    PRICE_COMPLIANT,
+    PRICE_OVER_LIMIT,
+    PRICE_SPEC_MISMATCH,
+    PRICE_UNIT_MISMATCH,
+    PRICE_UNKNOWN,
+    evaluate_price,
+)
+from .scope import (
+    SCOPE_MATCHED,
+    SCOPE_NOT_MATCHED,
+    SCOPE_NOT_RESTRICTED,
+    SCOPE_UNKNOWN,
+    evaluate_scope,
+)
 
 
 @dataclass(frozen=True)
@@ -46,6 +72,14 @@ class CostGateResult:
             "mapping_backlog": list(self.mapping_backlog),
             "governance_backlog": list(self.governance_backlog),
         }
+
+
+def _annotate(clue: dict[str, Any], line_ref: str) -> dict[str, Any]:
+    """给线索补齐主体键与分组（R5-S3 / R5-S2 / R5-Q4）。"""
+    clue.setdefault("subject_type", SUBJECT_FEE_LINE)
+    clue.setdefault("subject_ref", line_ref)
+    clue.setdefault("group", CATEGORY_GROUP.get(clue.get("category", ""), GROUP_ADVISORY))
+    return clue
 
 
 def run_cost_gate(
@@ -83,7 +117,7 @@ def run_cost_gate(
 
         coding_row = coding_by_ref.get(line_ref)
         if coding_row is not None:
-            line_clues.extend(c.to_dict() for c in coding_row.clues)
+            line_clues.extend(_annotate(c.to_dict(), line_ref) for c in coding_row.clues)
 
         # --- 目录（1.4）：未精确命中要出线索（R4-B7）---
         cat = query_catalog(session, name=name, spec=spec, purpose=PURPOSE_EXISTENCE,
@@ -92,7 +126,7 @@ def run_cost_gate(
         catalog_ok = cat.match_type == MATCH_EXACT and entry is not None
         if not catalog_ok:
             category = CATALOG_CANDIDATE if cat.match_type == MATCH_CANDIDATE else CATALOG_NOT_FOUND
-            line_clues.append({
+            line_clues.append(_annotate({
                 "category": category,
                 "rule_code": RULE_CATALOG,
                 "quote": cat.undetermined_reason or f"目录版本 {version_key.catalog_version} 未精确命中「{name}」",
@@ -105,11 +139,11 @@ def run_cost_gate(
                     "match_type": cat.match_type,
                     "candidates": [c.to_dict() for c in cat.candidates],
                 },
-            })
+            }, line_ref))
             line_reasons.append(f"目录未精确命中（{cat.match_type}）")
 
         # --- 支付范围（1.6）---
-        scope_state = "unknown"
+        scope_state = SCOPE_UNKNOWN
         if entry is not None and entry.restriction_text:
             scope = evaluate_scope(
                 session,
@@ -120,14 +154,15 @@ def run_cost_gate(
             )
             scope_state = scope.state
             if scope.clue:
-                line_clues.append(scope.clue)
+                line_clues.append(_annotate(scope.clue, line_ref))
             if not scope.determined:
                 line_reasons.append(scope.reason or "限定支付范围未判定")
+                governance.extend(scope.governance)
         elif entry is not None:
             scope_state = SCOPE_NOT_RESTRICTED
 
         # --- 限价（1.7）---
-        price_state = "unknown"
+        price_state = PRICE_UNKNOWN
         if entry is not None:
             price_eval = evaluate_price(
                 session,
@@ -140,11 +175,10 @@ def run_cost_gate(
                 region_codes=regions,
                 source_ref=entry.source_ref,
                 day=version_key.service_date,
-                catalog_version=version_key.catalog_version,
             )
             price_state = price_eval.state
             if price_eval.clue:
-                line_clues.append(price_eval.clue)
+                line_clues.append(_annotate(price_eval.clue, line_ref))
             if price_state in (PRICE_UNIT_MISMATCH, PRICE_SPEC_MISMATCH):
                 # 数据治理问题：单列待办，治理侧才看得到积压（R4-Q4）
                 governance.append({
@@ -159,12 +193,10 @@ def run_cost_gate(
 
         code_ok = bool(coding_row and coding_row.covered)
         scope_ok = scope_state in (SCOPE_NOT_RESTRICTED, SCOPE_MATCHED, SCOPE_NOT_MATCHED)
-        price_ok = price_state in ("compliant", "over_limit")
+        price_ok = price_state in (PRICE_COMPLIANT, PRICE_OVER_LIMIT)
 
         if not code_ok:
             line_reasons.append("编码未确定")
-        if not scope_ok and scope_state == "unknown" and not line_reasons:
-            line_reasons.append("限定支付范围未判定")
 
         is_covered = catalog_ok and code_ok and scope_ok and price_ok
         if is_covered:
@@ -174,12 +206,16 @@ def run_cost_gate(
             else:
                 clean += 1
         else:
-            for reason in line_reasons or ["未判定"]:
+            if not line_reasons:
+                # 兜底：有未判定状态却没有原因，本身就是缺陷，要看得见（R5-S8）
+                line_reasons.append("未判定（原因缺失）")
+            for reason in line_reasons:
                 reasons[reason] = reasons.get(reason, 0) + 1
 
         out_lines.append({
             "line_ref": line_ref,
             "name": name,
+            "spec": spec,
             "catalog_match": cat.match_type,
             "mapped_code": coding_row.mapped_code if coding_row else None,
             "scope_state": scope_state,
@@ -199,6 +235,9 @@ def run_cost_gate(
         "undetermined_lines": total - covered,
         "reasons": reasons,
         "clue_count": len(all_clues),
+        "violation_clues": sum(1 for c in all_clues if c.get("group") == GROUP_VIOLATION),
+        "advisory_clues": sum(1 for c in all_clues if c.get("group") == GROUP_ADVISORY),
+        "candidate_clues": sum(1 for c in all_clues if c.get("group") == GROUP_CANDIDATE),
     }
     return CostGateResult(
         lines=tuple(out_lines),

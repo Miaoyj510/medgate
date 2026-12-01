@@ -24,11 +24,20 @@ from ..catalog.query import PURPOSE_CLASS, query_catalog
 from ..catalog.version import VersionKey, assert_resolved
 from ..models import MAPPING_DRUG, CodeMapping, CodeMappingLink
 
-CATEGORY_CODE_INVALID = "编码不符"
-CATEGORY_INFO_MISSING = "信息缺失"
+# 类别与规则编号统一从 medgate.codes 取（R5-S6：此前这里与 price.py 各定义一份，
+# 值相同、两处定义，接 1.13 台账时仍要扫五个文件）
+from ..codes import (
+    CODE_INVALID,
+    INFO_MISSING,
+    RULE_CODE,
+    RULE_INFO,
+)
 
-RULE_CODE_INVALID = "COST-CODE-004"
-RULE_CODE_MISSING = "COST-INFO-005"
+CATEGORY_CODE_INVALID = CODE_INVALID
+CATEGORY_INFO_MISSING = INFO_MISSING
+
+RULE_CODE_INVALID = RULE_CODE
+RULE_CODE_MISSING = RULE_INFO
 
 
 @dataclass(frozen=True)

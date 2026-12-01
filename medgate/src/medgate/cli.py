@@ -168,6 +168,40 @@ def _cmd_import_labels(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def _cmd_import_ddi_rules(args: argparse.Namespace) -> int:
+    """导入 DDI 药品对规则（增量 1.9）。"""
+    from .drugs import import_ddi_rules
+
+    with session_scope() as session:
+        report = import_ddi_rules(args.file, session)
+    print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) if args.json
+          else report.to_text())
+    return 0 if report.ok else 1
+
+
+def _cmd_import_ddi_scope(args: argparse.Namespace) -> int:
+    """导入 DDI 库覆盖范围（增量 1.9）。"""
+    from .drugs import import_ddi_scope
+
+    with session_scope() as session:
+        report = import_ddi_scope(args.file, session)
+    print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) if args.json
+          else report.to_text())
+    return 0 if report.ok else 1
+
+
+def _cmd_review_case(args: argparse.Namespace) -> int:
+    """双闸门编排（增量 1.10）：并行核对 + 跨闸门冲突检测。"""
+    from .orchestration import run_case
+
+    case = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    result = run_case(case, parallel=not args.sequential)
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    if result.status == "blocked":
+        return 2
+    return 0 if not result.coverage.get("conflict_count") else 1
+
+
 def _cmd_review_prescriptions(args: argparse.Namespace) -> int:
     """用药侧（闸门二）核查：禁忌 / 剂量 / 黑框警告 / 适应症候选。"""
     from .drugs import review_prescriptions
@@ -289,6 +323,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--file", required=True)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=_cmd_import_labels)
+
+    p = sub.add_parser("import-ddi-rules", help="导入 DDI 药品对规则")
+    p.add_argument("--file", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_import_ddi_rules)
+
+    p = sub.add_parser("import-ddi-scope", help="导入 DDI 库覆盖范围")
+    p.add_argument("--file", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_import_ddi_scope)
+
+    p = sub.add_parser("review-case", help="双闸门编排核对（并行 + 冲突检测）")
+    p.add_argument("--file", required=True, help="案件 JSON（含 lines / prescriptions）")
+    p.add_argument("--sequential", action="store_true", help="串行执行两闸门（调试用）")
+    p.set_defaults(func=_cmd_review_case)
 
     p = sub.add_parser("review-prescriptions", help="用药侧核查（禁忌/剂量/黑框/适应症候选）")
     p.add_argument("--file", required=True, help="案件 JSON（含 prescriptions）")

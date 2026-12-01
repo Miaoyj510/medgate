@@ -30,15 +30,21 @@ for _stream in (sys.stdout, sys.stderr):
 from medgate import config, db  # noqa: E402
 from medgate.coding import import_code_links, review_fee_lines  # noqa: E402
 from medgate.cost import run_cost_gate  # noqa: E402
-from medgate.drugs import import_drug_labels, review_prescriptions  # noqa: E402
-from medgate.catalog import (
+from medgate.drugs import (  # noqa: E402
+    import_ddi_rules,
+    import_ddi_scope,
+    import_drug_labels,
+    review_prescriptions,
+)
+from medgate.orchestration import run_case  # noqa: E402
+from medgate.catalog import (  # noqa: E402
     import_aliases,
     import_catalog,
     import_codes,
     import_price_standards,
     import_scope_elements,
     resolve_version_key,
-)  # noqa: E402
+)
 from medgate.models import CatalogEntry, CodeMapping  # noqa: E402
 
 SEED = ROOT / "medgate" / "seed" / "catalog_sample.csv"
@@ -49,6 +55,9 @@ FEE_LINES = ROOT / "medgate" / "seed" / "fee_lines_sample.json"
 PRICES = ROOT / "medgate" / "seed" / "price_sample.csv"
 FEE_CASE = ROOT / "medgate" / "seed" / "fee_case_sample.json"
 SCOPE_ELEMENTS = ROOT / "medgate" / "seed" / "scope_elements_sample.csv"
+DDI_RULES = ROOT / "medgate" / "seed" / "ddi_rules_sample.csv"
+DDI_SCOPE = ROOT / "medgate" / "seed" / "ddi_scope_sample.csv"
+CASE = ROOT / "medgate" / "seed" / "case_sample.json"
 DRUG_LABELS = ROOT / "medgate" / "seed" / "drug_labels_sample.csv"
 RX_CASE = ROOT / "medgate" / "seed" / "prescription_case_sample.json"
 EXPECTED = {
@@ -69,9 +78,17 @@ EXPECTED = {
     "gate_clues": 1,
     "scope_elements_inserted": 10,
     "drug_labels_inserted": 5,
-    "rx_total": 3,
-    "rx_covered": 3,
-    "rx_clued": 3,
+    "ddi_rules_inserted": 4,
+    "ddi_scope_inserted": 8,
+    "rx_total": 4,
+    "rx_covered": 4,
+    "rx_clued": 4,
+    "ddi_pairs_total": 3,
+    "ddi_pairs_checked": 3,
+    "ddi_findings": 1,
+    "case_status": "needs_human",
+    "case_conflicts": 2,
+    "case_clues": 6,
 }
 
 
@@ -93,6 +110,8 @@ def main() -> int:
             price_report = import_price_standards(PRICES, session)
             scope_report = import_scope_elements(SCOPE_ELEMENTS, session)
             label_report = import_drug_labels(DRUG_LABELS, session)
+            ddi_rule_report = import_ddi_rules(DDI_RULES, session)
+            ddi_scope_report = import_ddi_scope(DDI_SCOPE, session)
 
         with db.session_scope() as session:
             if session.query(CatalogEntry).count() != EXPECTED["inserted"]:
@@ -126,6 +145,10 @@ def main() -> int:
                 diagnoses=rx_case.get("diagnoses", []),
             )
 
+        # 编排（增量 1.10）：两闸门并行 + 跨闸门冲突检测
+        case_input = json.loads(CASE.read_text(encoding="utf-8"))
+        case_result = run_case(case_input)
+
         actual = {
             "total_rows": report.total_rows,
             "inserted": report.inserted,
@@ -144,9 +167,17 @@ def main() -> int:
             "gate_clues": len(gate_result.clues),
             "scope_elements_inserted": scope_report.inserted,
             "drug_labels_inserted": label_report.inserted,
+            "ddi_rules_inserted": ddi_rule_report.inserted,
+            "ddi_scope_inserted": ddi_scope_report.inserted,
             "rx_total": rx_result.coverage["total_prescriptions"],
             "rx_covered": rx_result.coverage["covered_prescriptions"],
             "rx_clued": rx_result.coverage["clued_prescriptions"],
+            "ddi_pairs_total": rx_result.coverage["ddi_pairs_total"],
+            "ddi_pairs_checked": rx_result.coverage["ddi_pairs_checked"],
+            "ddi_findings": len(rx_result.ddi["findings"]),
+            "case_status": case_result.status,
+            "case_conflicts": len(case_result.conflicts),
+            "case_clues": len(case_result.clues),
         }
         for key_name, expected in EXPECTED.items():
             if actual[key_name] != expected:
@@ -169,7 +200,9 @@ def main() -> int:
         "编码 11 条；别名 6 条；映射 12 条；"
         "费用编码核查 覆盖 2 / 未判定 2 / 待办 2；价格标准 12 条；"
         "闸门一组合 覆盖 3/3、线索 1（支付范围不符）；"
-        "要素词典 10 条、说明书 5 条、用药侧 3 张处方（已核 3、带线索 3）；"
+        "要素词典 10 条、说明书 5 条、DDI 规则 4 条、库覆盖 8 条；"
+        "用药侧 4 张处方（已核 4、带线索 4）、DDI 药对 3 对（已核 3、发现 1）；"
+        "编排：状态 needs_human、冲突 2 处、线索 6 条；"
         "版本键 2026-03-14→NRDL-2025、2025-12-31→NRDL-2024、2023-06-01 阻断。"
     )
     return 0

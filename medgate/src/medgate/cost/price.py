@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 
 from ..catalog.version import pick_price_standard
 from ..models import CatalogEntry
+from ..codes import LIMIT_OVER, RULE_LIMIT
 
 PRICE_COMPLIANT = "compliant"
 PRICE_OVER_LIMIT = "over_limit"
@@ -39,9 +40,7 @@ PRICE_UNIT_MISMATCH = "unit_mismatch"
 PRICE_SPEC_MISMATCH = "spec_mismatch"
 PRICE_MISSING_PRICE = "missing_price"
 PRICE_AMBIGUOUS = "ambiguous"
-
-CATEGORY_LIMIT = "限价不符"
-RULE_LIMIT = "COST-LIMIT-003"
+PRICE_UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True)
@@ -111,11 +110,12 @@ def evaluate_price(
     region_codes: tuple[str, ...] = ("CN",),
     source_ref: str | None = None,
     day: date | None = None,
-    catalog_version: str | None = None,
 ) -> PriceEvaluation:
     """判定一条费用明细的限价。
 
     `day` 取就诊日期（版本键里已有），用于价格行自身的生效区间过滤。
+    目录版本一律取**条目自身**的 `catalog_version`（R5-S11），不接受调用方另传，
+    避免"忘了传"就变成跨目录版本取价。
     """
     if day is None:
         day = date.today()
@@ -154,7 +154,7 @@ def evaluate_price(
         price_version=price_version,
         region_codes=region_codes,
         day=day,
-        catalog_version=catalog_version,
+        catalog_version=entry.catalog_version,
     )
     if ambiguous:
         return PriceEvaluation(
@@ -209,7 +209,7 @@ def evaluate_price(
     # 4) 正式比较（Decimal 精确比较，不用浮点容差）
     if price > std.limit_price:
         clue = {
-            "category": CATEGORY_LIMIT,
+            "category": LIMIT_OVER,
             "rule_code": RULE_LIMIT,
             "quote": f"目录支付标准 {std.limit_price} 元/{unit_std}，明细单价 {price} 元/{unit_line}",
             "source_ref": source_ref or "price_standard（价格标准）",

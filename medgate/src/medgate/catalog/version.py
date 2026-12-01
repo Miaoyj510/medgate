@@ -308,6 +308,10 @@ def pick_price_standard(
 
     规则：价格版本一致 + 行自身生效区间覆盖就诊日期 + 属地优先级（region_codes 顺序）。
     返回 (价格标准行 | None, 是否多义)。**不得随意取第一条**。
+
+    `catalog_version` 缺省时取**条目自身的目录版本**（R5-S11）：此前形参可选，
+    不传就等于不加目录版本过滤，跨目录版本取价——而 entry 自己就带着
+    catalog_version，正确值不需要调用方提供。
     """
     stmt = select(PriceStandard).where(
         PriceStandard.catalog_entry_id == entry.id,
@@ -316,9 +320,10 @@ def pick_price_standard(
     )
     if price_version:
         stmt = stmt.where(PriceStandard.price_version == price_version)
-    if catalog_version:
+    version_to_match = catalog_version or getattr(entry, "catalog_version", None)
+    if version_to_match:
         # 目录版本与价格版本必须相配：2026 版目录配 2025Q4 价格是最常见的错配（R4-Q5）
-        stmt = stmt.where(PriceStandard.catalog_version == catalog_version)
+        stmt = stmt.where(PriceStandard.catalog_version == version_to_match)
     if region_codes:
         stmt = stmt.where(PriceStandard.region_code.in_(region_codes))
     rows = list(session.scalars(stmt).all())

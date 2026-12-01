@@ -12,22 +12,41 @@
   ],
   "prescriptions": [
     {
+      "rx_ref": "RX1",
       "name": "二甲双胍缓释片",
+      "dosage_form": "片剂",
       "spec": "0.5g",
       "dose": 500,
-      "dose_unit": "mg"
+      "dose_unit": "mg",
+      "dose_basis": "daily"
     },
     {
+      "rx_ref": "RX2",
       "name": "二甲双胍缓释片",
+      "dosage_form": "片剂",
       "spec": "0.5g",
       "dose": 2500,
-      "dose_unit": "mg"
+      "dose_unit": "mg",
+      "dose_basis": "daily"
     },
     {
+      "rx_ref": "RX3",
       "name": "阿莫西林胶囊",
+      "dosage_form": "胶囊",
       "spec": "0.25g",
       "dose": 1500,
-      "dose_unit": "mg"
+      "dose_unit": "mg",
+      "dose_basis": "daily"
+    },
+    {
+      "rx_ref": "RX4",
+      "name": "地高辛片",
+      "dosage_form": "片剂",
+      "spec": "0.25mg",
+      "dose": 0.25,
+      "dose_unit": "mg",
+      "dose_basis": "single",
+      "frequency": 4
     }
   ]
 }

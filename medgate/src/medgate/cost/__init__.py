@@ -1,6 +1,6 @@
 """费用侧（闸门一）的判定能力：支付范围（1.6）、限价（1.7）与组合入口。"""
 
-from .codes import (
+from ..codes import (
     CATALOG_CANDIDATE,
     CATALOG_NOT_FOUND,
     CODE_AMBIGUOUS,
@@ -25,6 +25,7 @@ from .price import (
     PRICE_SPEC_MISMATCH,
     PRICE_UNIT_MISMATCH,
     PRICE_UNIT_UNKNOWN,
+    PRICE_UNKNOWN,
     PriceEvaluation,
     evaluate_price,
 )
@@ -58,6 +59,7 @@ __all__ = [
     "PRICE_SPEC_MISMATCH",
     "PRICE_UNIT_MISMATCH",
     "PRICE_UNIT_UNKNOWN",
+    "PRICE_UNKNOWN",
     "SCOPE_MATCHED",
     "SCOPE_NOT_MATCHED",
     "SCOPE_NOT_RESTRICTED",
