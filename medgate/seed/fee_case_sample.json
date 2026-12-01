@@ -1,0 +1,36 @@
+{
+  "region": "江西-南昌",
+  "service_date": "2026-03-14",
+  "diagnoses": [
+    {
+      "local_code": "DX0001",
+      "name": "2型糖尿病"
+    }
+  ],
+  "lines": [
+    {
+      "line_ref": "L1",
+      "local_code": "XY0002",
+      "name": "二甲双胍缓释片",
+      "spec": "0.5g",
+      "price": 0.42,
+      "unit": "片"
+    },
+    {
+      "line_ref": "L2",
+      "local_code": "XY0003",
+      "name": "地高辛片",
+      "spec": "0.25mg",
+      "price": 0.28,
+      "unit": "片"
+    },
+    {
+      "line_ref": "L3",
+      "local_code": "XY0001",
+      "name": "阿莫西林胶囊",
+      "spec": "0.25g",
+      "price": 0.35,
+      "unit": "粒"
+    }
+  ]
+}

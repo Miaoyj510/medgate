@@ -29,7 +29,14 @@ for _stream in (sys.stdout, sys.stderr):
 
 from medgate import config, db  # noqa: E402
 from medgate.coding import import_code_links, review_fee_lines  # noqa: E402
-from medgate.catalog import import_aliases, import_catalog, import_codes, resolve_version_key  # noqa: E402
+from medgate.cost import run_cost_gate  # noqa: E402
+from medgate.catalog import (
+    import_aliases,
+    import_catalog,
+    import_codes,
+    import_price_standards,
+    resolve_version_key,
+)  # noqa: E402
 from medgate.models import CatalogEntry, CodeMapping  # noqa: E402
 
 SEED = ROOT / "medgate" / "seed" / "catalog_sample.csv"
@@ -37,6 +44,8 @@ CODES = ROOT / "medgate" / "seed" / "codes_sample.csv"
 ALIASES = ROOT / "medgate" / "seed" / "catalog_aliases.csv"
 MAPPINGS = ROOT / "medgate" / "seed" / "mappings_sample.csv"
 FEE_LINES = ROOT / "medgate" / "seed" / "fee_lines_sample.json"
+PRICES = ROOT / "medgate" / "seed" / "price_sample.csv"
+FEE_CASE = ROOT / "medgate" / "seed" / "fee_case_sample.json"
 EXPECTED = {
     "total_rows": 24,
     "inserted": 21,
@@ -49,6 +58,10 @@ EXPECTED = {
     "fee_covered": 2,
     "fee_undetermined": 2,
     "fee_backlog": 2,
+    "prices_inserted": 12,
+    "gate_covered": 3,
+    "gate_total": 3,
+    "gate_clues": 1,
 }
 
 
@@ -67,6 +80,7 @@ def main() -> int:
             code_report = import_codes(CODES, session)
             alias_report = import_aliases(ALIASES, session)
             mapping_report = import_code_links(MAPPINGS, session)
+            price_report = import_price_standards(PRICES, session)
 
         with db.session_scope() as session:
             if session.query(CatalogEntry).count() != EXPECTED["inserted"]:
@@ -90,6 +104,9 @@ def main() -> int:
             # 费用侧编码核查：覆盖 / 未判定 / 待办池
             fee_lines = json.loads(FEE_LINES.read_text(encoding="utf-8"))
             fee_result = review_fee_lines(session, fee_lines, key_new)
+            case = json.loads(FEE_CASE.read_text(encoding="utf-8"))
+            gate_result = run_cost_gate(session, case["lines"], key_new,
+                                        diagnoses=case.get("diagnoses"))
 
         actual = {
             "total_rows": report.total_rows,
@@ -103,6 +120,10 @@ def main() -> int:
             "fee_covered": fee_result.coverage["covered_lines"],
             "fee_undetermined": fee_result.coverage["undetermined_lines"],
             "fee_backlog": len(fee_result.mapping_backlog),
+            "prices_inserted": price_report.inserted,
+            "gate_covered": gate_result.coverage["covered_lines"],
+            "gate_total": gate_result.coverage["total_lines"],
+            "gate_clues": len(gate_result.clues),
         }
         for key_name, expected in EXPECTED.items():
             if actual[key_name] != expected:
@@ -123,7 +144,8 @@ def main() -> int:
     print(
         "冒烟通过：目录 24 行 → 入库 21 / 异常 3 / 警告 1；"
         "编码 11 条；别名 6 条；映射 12 条；"
-        "费用编码核查 覆盖 2 / 未判定 2 / 待办 2；"
+        "费用编码核查 覆盖 2 / 未判定 2 / 待办 2；价格标准 12 条；"
+        "闸门一组合 覆盖 3/3、线索 1（支付范围不符）；"
         "版本键 2026-03-14→NRDL-2025、2025-12-31→NRDL-2024、2023-06-01 阻断。"
     )
     return 0

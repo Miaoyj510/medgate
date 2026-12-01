@@ -24,7 +24,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import MAX_LENGTHS, CatalogAlias, CatalogEntry, CodeMapping
+from ..models import MAX_LENGTHS, CatalogAlias, CatalogEntry, CodeMapping, PriceStandard
 
 # 目录文件常见表头 → 内部字段
 FIELD_ALIASES: dict[str, tuple[str, ...]] = {
@@ -588,6 +588,108 @@ def import_codes(path: str | Path, session: Session) -> ImportReport:
             exists.name = name
             exists.class_flag = class_flag or None
             exists.effective_to = eff_to_date
+            if source_ref:
+                exists.source_ref = source_ref
+            report.updated += 1
+    session.flush()
+    return report
+
+
+def import_price_standards(path: str | Path, session: Session) -> ImportReport:
+    """导入价格标准（限价的权威来源，PRD 9.2.1 price_standard）。
+
+    一行 = 一个 (目录条目, 价格版本, 地区) 的支付标准。
+    目录条目按 (目录版本, 通用名, 剂型, 规格) 定位；找不到条目 → error（不静默丢弃）。
+    金额统一 4 位小数 Decimal；计价单位必填——单位缺失时判定方无法比较，
+    只能输出「限价不可判定」，因此在导入层就要求填。
+    """
+    report = ImportReport(source=str(path))
+    for idx, raw_row in read_rows(path):
+        report.total_rows += 1
+        flat: dict[str, str] = {}
+        for key, value in raw_row.items():
+            flat[str(key).strip()] = "" if value is None else str(value).strip()
+
+        def pick(*names: str) -> str:
+            for n in names:
+                if flat.get(n):
+                    return flat[n]
+            return ""
+
+        generic_name = pick("通用名")
+        dosage_form = pick("剂型")
+        spec = pick("规格")
+        price_version = pick("价格版本")
+        region_code = pick("地区")
+        limit_price_raw = pick("支付标准")
+        unit = pick("计价单位")
+        eff_from = _parse_date(pick("生效日期"))
+        eff_to = _parse_date(pick("失效日期"))
+        source_ref = pick("来源")
+
+        problems: list[RowIssue] = []
+        if not generic_name:
+            problems.append(RowIssue(idx, "error", "通用名", "缺少通用名", raw_row))
+        if not price_version:
+            problems.append(RowIssue(idx, "error", "价格版本", "缺少价格版本", raw_row))
+        if not region_code:
+            problems.append(RowIssue(idx, "error", "地区", "缺少地区", raw_row))
+        if not unit:
+            problems.append(RowIssue(idx, "error", "计价单位", "缺少计价单位（单位缺失将无法比较限价）", raw_row))
+        limit_price = _parse_money(limit_price_raw) if limit_price_raw else None
+        if limit_price_raw and limit_price is None:
+            problems.append(RowIssue(idx, "error", "支付标准",
+                                    f"支付标准无法解析为有限数值：{limit_price_raw!r}", raw_row))
+        if eff_from is None:
+            problems.append(RowIssue(idx, "error", "生效日期",
+                                    f"生效日期无法解析：{pick('生效日期')!r}", raw_row))
+        if eff_to is None:
+            problems.append(RowIssue(idx, "error", "失效日期",
+                                    f"失效日期无法解析：{pick('失效日期')!r}", raw_row))
+        report.issues.extend(problems)
+        if any(p.level == "error" for p in problems):
+            report.invalid += 1
+            continue
+
+        entry = session.scalars(
+            select(CatalogEntry).where(
+                CatalogEntry.generic_name == generic_name,
+                CatalogEntry.dosage_form == dosage_form,
+                CatalogEntry.spec == spec,
+                CatalogEntry.effective_from <= eff_from,
+                CatalogEntry.effective_to >= eff_from,
+            ).order_by(CatalogEntry.catalog_version.desc())
+        ).first()
+        if entry is None:
+            report.issues.append(RowIssue(idx, "error", "catalog_entry",
+                                          f"找不到对应的目录条目：{generic_name}/{dosage_form}/{spec}", raw_row))
+            report.invalid += 1
+            continue
+
+        exists = session.scalars(
+            select(PriceStandard).where(
+                PriceStandard.catalog_entry_id == entry.id,
+                PriceStandard.price_version == price_version,
+                PriceStandard.region_code == region_code,
+            )
+        ).first()
+        if exists is None:
+            session.add(PriceStandard(
+                catalog_entry_id=entry.id,
+                price_version=price_version,
+                region_code=region_code,
+                limit_price=limit_price,
+                unit=unit,
+                effective_from=eff_from,
+                effective_to=eff_to,
+                source_ref=source_ref or None,
+            ))
+            report.inserted += 1
+        else:
+            exists.limit_price = limit_price
+            exists.unit = unit
+            exists.effective_from = eff_from
+            exists.effective_to = eff_to
             if source_ref:
                 exists.source_ref = source_ref
             report.updated += 1

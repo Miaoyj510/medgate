@@ -125,6 +125,10 @@ class PriceStandard(Base):
     price_version: Mapped[str] = mapped_column(String(32))
     region_code: Mapped[str] = mapped_column(String(32))     # 省份或统筹区
     limit_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
+    # 计价单位（支 / 片 / 粒 / 盒…）：单位或规格不可比时**不得判超限**，
+    # 否则会把「盒价 vs 片价」误判成超限（增量 1.7）
+    unit: Mapped[str | None] = mapped_column(String(16))
+    source_ref: Mapped[str | None] = mapped_column(String(256))
     effective_from: Mapped[date | None] = mapped_column(Date)
     effective_to: Mapped[date | None] = mapped_column(Date)
 

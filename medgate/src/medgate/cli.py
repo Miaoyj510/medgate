@@ -112,6 +112,37 @@ def _cmd_review_codes(args: argparse.Namespace) -> int:
     return 0 if result.coverage.get("undetermined_lines", 0) == 0 else 1
 
 
+def _cmd_import_prices(args: argparse.Namespace) -> int:
+    from .catalog import import_price_standards
+
+    with session_scope() as session:
+        report = import_price_standards(args.file, session)
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(report.to_text())
+    return 0 if report.ok else 1
+
+
+def _cmd_review_fee(args: argparse.Namespace) -> int:
+    """费用侧（闸门一）整体核对：编码 + 支付范围 + 限价。"""
+    from .cost import run_cost_gate
+    from .catalog import resolve_version_key
+
+    case = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    region = args.region or case.get("region", "江西-南昌")
+    service_date = args.date or case.get("service_date", "2026-03-14")
+    with session_scope() as session:
+        key = resolve_version_key(session, region, service_date)
+        if not key.resolved:
+            print(f"版本未唯一解析，已按 HB-1 阻断：{key.blocked_reason}", file=sys.stderr)
+            return 1
+        result = run_cost_gate(session, case.get("lines", []), key,
+                               diagnoses=case.get("diagnoses"))
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    return 0 if result.coverage.get("undetermined_lines", 0) == 0 else 1
+
+
 def _cmd_query_catalog(args: argparse.Namespace) -> int:
     """目录确定性查询（精确匹配 / 候选集 / 未判定原因）。"""
     from .catalog import query_catalog, resolve_version_key
@@ -186,6 +217,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--region", default="江西-南昌")
     p.add_argument("--date", default="2026-03-14")
     p.set_defaults(func=_cmd_review_codes)
+
+    p = sub.add_parser("import-prices", help="导入价格标准")
+    p.add_argument("--file", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_import_prices)
+
+    p = sub.add_parser("review-fee", help="费用侧核对（编码 + 支付范围 + 限价）")
+    p.add_argument("--file", required=True, help="案件 JSON（含 lines 与 diagnoses）")
+    p.add_argument("--region", default=None)
+    p.add_argument("--date", default=None)
+    p.set_defaults(func=_cmd_review_fee)
 
     p = sub.add_parser("query-catalog", help="目录确定性查询")
     p.add_argument("--name", required=True, help="通用名 / 商品名 / 院内名")
