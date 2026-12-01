@@ -106,6 +106,8 @@ EXPECTED = {
     "signoff_status_both": "G1_BOTH_SIGNED",
     "appeal_layers": 6,
     "appeal_case_status": "G1_SIGNED_OVERRIDE",
+    "archive_cross_open": False,
+    "appeal_snapshot_bound": True,
 }
 
 
@@ -177,26 +179,40 @@ def main() -> int:
         case_result = run_case(case_input)
 
         # 双岗签核（增量 1.11）+ 申诉复核（增量 1.12）
+        from medgate.orchestration.signoff import register_signer
         with db.session_scope() as s:
-            record = open_case(s, case_result, raw_case=case_input)
+            register_signer(s, "李医保", "医保办审核员", source_ref="示例登记表")
+            register_signer(s, "张药师", "临床药师", source_ref="示例登记表")
+            opened = open_case(s, case_result, raw_case=case_input)
+            case_id = opened["case_id"]
             s.flush()
-            signoff_pending = record.status
-            sign(s, record.case_id, gate="cost", role="医保办审核员",
+            signoff_pending = opened["status"]
+            sign(s, case_id, gate="cost", role="医保办审核员",
                  actor="李医保", conclusion="agree", reason="费用侧线索已核")
             s.flush()
-            archive_after_one = can_archive(s, record.case_id)["allowed"]
-            sign(s, record.case_id, gate="drug", role="临床药师",
+            archive_after_one = can_archive(s, case_id)["allowed"]
+            sign(s, case_id, gate="drug", role="临床药师",
                  actor="张药师", conclusion="agree", reason="用药侧线索已核")
             s.flush()
-            signoff_both = record.status
-            archive_ok = can_archive(s, record.case_id)["allowed"]
+            # 跨闸门冲突未裁决 → 仍不得归档（R7-B1）
+            archive_cross_open = can_archive(s, case_id)["allowed"]
+            sign(s, case_id, gate="cross", role="医保办审核员",
+                 actor="李医保", conclusion="agree", reason="双岗共同裁决之一")
+            sign(s, case_id, gate="cross", role="临床药师",
+                 actor="张药师", conclusion="agree", reason="双岗共同裁决之二")
+            s.flush()
+            from medgate.models import CaseRecord
+            from sqlalchemy import select as _select
+            signoff_both = s.scalars(
+                _select(CaseRecord).where(CaseRecord.case_id == case_id)).one().status
+            archive_ok = can_archive(s, case_id)["allowed"]
             clue_id = next(
                 f"fee_line:{c['subject_ref']}" for c in case_result.clues
                 if c["subject_type"] == "fee_line"
             )
             submitted = submit_appeal(
-                s, case_id=record.case_id, clue_id=clue_id,
-                appellant_role="临床药师", reason="该用药有临床必要性",
+                s, case_id=case_id, clue_id=clue_id,
+                appellant_role="医保办审核员", reason="该明细属于合理用药",
                 expected_action="撤销线索",
             )
             s.flush()
@@ -204,11 +220,13 @@ def main() -> int:
             s.flush()
             decided = decide_appeal(
                 s, submitted["appeal_id"], decision="撤销线索",
-                decided_by="张药师", decided_role="临床药师", reason="临床必要性成立",
+                decided_by="李医保", decided_role="医保办审核员",
+                reason="临床必要性成立，撤销该线索",
             )
             s.flush()
             appeal_case_status = decided.get("case_status", "")
             appeal_layers = len(pack.get("layers") or {})
+            appeal_snapshot_bound = pack.get("snapshot_id") is not None
 
         actual = {
             "total_rows": report.total_rows,
@@ -240,6 +258,8 @@ def main() -> int:
             "case_status": case_result.status,
             "case_conflicts": len(case_result.conflicts),
             "case_clues": len(case_result.clues),
+            "archive_cross_open": archive_cross_open,
+            "appeal_snapshot_bound": appeal_snapshot_bound,
             "signoff_status_pending": signoff_pending,
             "signoff_status_both": signoff_both,
             "appeal_layers": appeal_layers,
@@ -251,6 +271,8 @@ def main() -> int:
 
         if archive_after_one:
             failures.append("单岗签核后不应允许归档（HB-6）")
+        if archive_cross_open:
+            failures.append("跨闸门冲突未裁决时不应允许归档（R7-B1）")
         if not archive_ok:
             failures.append("双岗齐备后应允许归档")
         if not pack.get("ok"):
@@ -276,7 +298,7 @@ def main() -> int:
         "要素词典 10 条、说明书 5 条、DDI 库 1 个、规则 4 条、库覆盖 7 条；"
         "用药侧 4 张处方（已核 4、带线索 4）、DDI 药对 3 对（已核 3、发现 1）；"
         "编排：状态 needs_human、冲突 3 处、线索 6 条；"
-        "双岗签核 G1_PENDING→G1_BOTH_SIGNED（单岗不得归档）；"
+        "双岗签核 G1_PENDING→G1_BOTH_SIGNED（单岗不得归档、跨闸冲突未裁决不得归档）；"
         "申诉：六层证据包 6 层、结论「撤销线索」→G1_SIGNED_OVERRIDE；"
         "版本键 2026-03-14→NRDL-2025、2025-12-31→NRDL-2024、2023-06-01 阻断。"
     )

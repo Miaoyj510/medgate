@@ -152,6 +152,7 @@ def test_r6b4_dose_mismatch_is_a_data_conflict(session):
     case = _case()
     case["lines"][0]["dose"] = 500
     case["lines"][0]["dose_unit"] = "mg"
+    case["lines"][0]["dose_basis"] = "daily"
     case["prescriptions"][0]["dose"] = 1000
     result = run_case(case, session=session)
     data = [c for c in result.conflicts if c["type"] == "数据冲突"]

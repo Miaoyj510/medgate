@@ -74,6 +74,7 @@ class EvidencePack(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     appeal_id: Mapped[int] = mapped_column(Integer)
     case_id: Mapped[str] = mapped_column(String(64))
+    snapshot_id: Mapped[int | None] = mapped_column(Integer)   # 绑死"包来自哪个快照"
     layers_json: Mapped[str | None] = mapped_column(Text)
     missing_layers: Mapped[str | None] = mapped_column(Text)   # 逗号分隔
     complete: Mapped[bool] = mapped_column(default=False)

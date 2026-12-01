@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from sqlalchemy import func, select
@@ -172,6 +173,14 @@ def _run_drug_gate(case: dict[str, Any], version_key: VersionKey) -> dict[str, A
         }
 
 
+def _decimal(value: Any) -> Decimal | None:
+    """把剂量转成 Decimal 比较：500 与 500.0 是同一个数（R7-S6）。"""
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+
 def _not_paid_state(line: dict[str, Any]) -> str | None:
     """该费用明细是否处于"不支付"状态（PRD 8.10 冲突类型 1）。"""
     if line.get("catalog_match") == "not_found":
@@ -229,7 +238,7 @@ def _detect_semantic_conflicts(cost: dict[str, Any], drug: dict[str, Any]) -> li
                 "drug_evidence": {
                     "rx_ref": rx.get("rx_ref"),
                     "contraindication_state": states.get("contraindication"),
-                    "label_version": (rx.get("states") or {}).get("label"),
+                    "label_version": rx.get("label_version"),
                 },
             })
     return conflicts
@@ -270,8 +279,10 @@ def _detect_data_conflicts(cost: dict[str, Any], drug: dict[str, Any]) -> list[d
                     })
                 line_dose = line.get("dose")
                 rx_dose = rx.get("dose")
-                if line_dose is not None and rx_dose is not None:
-                    if str(line_dose) != str(rx_dose):
+                # 只在**同一剂量口径**下比较（single vs daily 不可比，R7-S6）
+                same_basis = (line.get("dose_basis") or "") == (rx.get("dose_basis") or "")
+                if (line_dose is not None and rx_dose is not None and same_basis
+                        and _decimal(line_dose) != _decimal(rx_dose)):
                         conflicts.append({
                             "type": CONFLICT_DATA,
                             "subtype": "dose_mismatch",
@@ -291,7 +302,7 @@ def _detect_data_conflicts(cost: dict[str, Any], drug: dict[str, Any]) -> list[d
                     "type": CONFLICT_DATA,
                     "subtype": "missing_in_prescription",
                     "subject": key,
-                    "detail": "费用明细中的药品在处方中不存在（开了没收），要求补件核对",
+                    "detail": "费用明细中的药品在处方中不存在（收了没开），要求补件核对",
                     "cost_ref": line.get("line_ref"),
                     "drug_ref": None,
                     "cost_evidence": {"line_ref": line.get("line_ref"), "name": line.get("name")},
@@ -304,7 +315,7 @@ def _detect_data_conflicts(cost: dict[str, Any], drug: dict[str, Any]) -> list[d
                     "type": CONFLICT_DATA,
                     "subtype": "missing_in_fee",
                     "subject": key,
-                    "detail": "处方中的药品在费用明细中不存在（收了没开），要求补件核对",
+                    "detail": "处方中的药品在费用明细中不存在（开了没收），要求补件核对",
                     "cost_ref": None,
                     "drug_ref": rx.get("rx_ref"),
                     "cost_evidence": None,

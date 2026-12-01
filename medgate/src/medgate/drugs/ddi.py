@@ -110,6 +110,7 @@ def _library_meta(session: Session, day) -> dict[str, dict[str, Any]]:
                 "effective_from": row.effective_from,
                 "effective_to": row.effective_to,
                 "declared": True,
+                "coverage_complete": bool(row.coverage_complete),
             }
     return out
 
@@ -173,6 +174,90 @@ def _evidence_version(library_version: str, meta: dict[str, Any] | None) -> str:
     return f"{start}~{end}@{library_version}"
 
 
+SEVERITY_RANK = {
+    SEVERITY_FORBIDDEN: 5,
+    SEVERITY_CONTRAINDICATED: 4,
+    SEVERITY_SEVERE: 3,
+    SEVERITY_MODERATE: 2,
+    SEVERITY_MILD: 1,
+}
+
+
+def _most_severe(per_library: dict[str, DdiRule],
+                 meta: dict[str, dict[str, Any]]) -> DdiRule | None:
+    """跨库时取**更保守的一侧**（CR-1 / R7-B7）。
+
+    先按严重程度取最高；严重程度相同再按库优先级取最高。
+    绝不因为"优先级低的库"而被悄悄降级成提示。
+    """
+    if not per_library:
+        return None
+    def _key(item):
+        lib, rule = item
+        severity = SEVERITY_RANK.get(rule.severity, 0)
+        priority = meta.get(lib, {}).get("priority", DEFAULT_PRIORITY)
+        # priority 越小越优先，取 max 时用负号
+        return (severity, -priority, lib)
+    return max(per_library.items(), key=_key)[1]
+
+
+def _emit_finding(pair, rule, by_library, per_library, conflict_note, triple,
+                  resolved_drugs, clues, findings, pair_status, meta) -> None:
+    """产出一条 DDI 线索（含依据库与分级留痕）。
+
+    注意：计数器由**调用方**累加——int 传进函数里自增不会影响外层。
+    """,
+    """产出一条 DDI 线索（含依据库与分级留痕）。"""
+    group, confidence = SEVERITY_PROFILE.get(rule.severity, (GROUP_ADVISORY, 0.6))
+    meta_version = rule.library_version
+    finding = DdiFinding(
+        drug_a=pair[0], drug_b=pair[1], severity=rule.severity,
+        mechanism=rule.mechanism, management=rule.management,
+        library_version=meta_version, source_ref=rule.source_ref,
+        rule_id=rule.id,
+        effective_from=rule.effective_from, effective_to=rule.effective_to,
+        all_libraries=tuple(sorted(by_library)),
+        evidence_version=_evidence_version(rule.library_version,
+                                           meta.get(rule.library_version)),
+    )
+    findings.append(finding)
+    pair_status[finding.subject_ref] = "checked"
+    detail = {
+        "drug_a": pair[0],
+        "drug_b": pair[1],
+        "severity": rule.severity,
+        "mechanism": rule.mechanism,
+        "management": rule.management,
+        "library_version": meta_version,
+        "all_libraries": list(finding.all_libraries),
+        "library_severities": {lib: r.severity for lib, r in sorted(per_library.items())},
+        "chosen_library": meta_version,
+        "rule_id": rule.id,
+        "effective_from": rule.effective_from.isoformat(),
+        "effective_to": rule.effective_to.isoformat(),
+        "field": "ddi_rule.mechanism",
+        "granularity": "按通用名匹配，未区分剂型（R6-Q1）",
+        "rx_refs": [rx for rx, name in resolved_drugs
+                    if name in (pair[0], pair[1])],
+    }
+    if conflict_note:
+        detail["conflict_note"] = conflict_note
+    clues.append({
+        "category": DRUG_INTERACTION,
+        "rule_code": RULE_INTERACTION,
+        "group": group,
+        "subject_type": SUBJECT_DRUG_PAIR,
+        "subject_ref": finding.subject_ref,
+        "quote": (rule.mechanism or "")[:300],
+        "source_ref": rule.source_ref or f"ddi_rule（DDI 库 {meta_version}）",
+        "version_triple": triple,
+        "evidence_version": finding.evidence_version,
+        "confidence": confidence,
+        "undetermined_reason": None,
+        "detail": detail,
+    })
+
+
 def evaluate_ddi(
     session: Session,
     resolved_drugs: list[tuple[str, str]],
@@ -198,6 +283,7 @@ def evaluate_ddi(
     findings: list[DdiFinding] = []
     pairs_total = 0
     pairs_checked = 0
+    declared_checked = 0      # 靠"库声明覆盖完整"判为已核的药对数
     undetermined_pairs: list[str] = []
     pair_status: dict[str, str] = {}
     seen_governance: set[tuple[str, str]] = set()
@@ -233,38 +319,86 @@ def evaluate_ddi(
             by_library: dict[str, list[DdiRule]] = {}
             for rule in rules:
                 by_library.setdefault(rule.library_version, []).append(rule)
+
             # 同一库内多条规则 → 不得静默择一
-            best_library = None
-            tie = False
-            ranked = sorted(
-                by_library.items(),
-                key=lambda kv: (meta.get(kv[0], {}).get("priority", DEFAULT_PRIORITY), kv[0]),
-            )
-            if ranked:
-                best_priority = meta.get(ranked[0][0], {}).get("priority", DEFAULT_PRIORITY)
-                tops = [lib for lib, _ in ranked
-                        if meta.get(lib, {}).get("priority", DEFAULT_PRIORITY) == best_priority]
-                if len(tops) > 1:
-                    tie = True
-                else:
-                    best_library = tops[0]
-            if tie:
-                _undetermined(
-                    pair,
-                    f"药品对（{pair[0]}/{pair[1]}）命中多个同优先级 DDI 库，未判定",
-                    "为这些库声明不同的库优先级（ddi_library.priority），或人工裁定采用哪一库",
+            per_library: dict[str, DdiRule] = {}
+            for lib, lib_rules in by_library.items():
+                distinct = {(r.severity, r.mechanism) for r in lib_rules}
+                if len(distinct) > 1:
+                    _undetermined(
+                        pair,
+                        f"药品对（{pair[0]}/{pair[1]}）在同一库内命中多条不一致的规则，未判定",
+                        "核对同一库内该药对的规则版本与生效区间",
+                    )
+                    break
+                per_library[lib] = sorted(lib_rules, key=lambda r: (r.effective_from, r.id))[0]
+            else:
+                # 未登记优先级的库视为"优先级未知"（R7-B7）：
+                # 与已登记库并存时无法确定用哪一库 → 未判定，不静默取低优先级的。
+                unregistered = sorted(lib for lib in per_library if lib not in meta)
+                if unregistered and len(per_library) > 1:
+                    _undetermined(
+                        pair,
+                        f"药品对（{pair[0]}/{pair[1]}）同时命中未登记优先级的 DDI 库"
+                        f"（{'/'.join(unregistered)}），无法确定采用哪一库，未判定",
+                        "在 ddi_library 中登记这些库版本的优先级",
+                    )
+                    continue
+                if unregistered and len(unregistered) > 1:
+                    _undetermined(
+                        pair,
+                        f"药品对（{pair[0]}/{pair[1]}）命中多个未登记优先级的 DDI 库，未判定",
+                        "在 ddi_library 中登记这些库版本的优先级",
+                    )
+                    continue
+                # 同一优先级多库 → 未判定
+                ranked = sorted(
+                    per_library.items(),
+                    key=lambda kv: (meta.get(kv[0], {}).get("priority", DEFAULT_PRIORITY), kv[0]),
                 )
-                continue
-            candidates = by_library.get(best_library or "", [])
-            distinct = {(r.severity, r.mechanism) for r in candidates}
-            if len(distinct) > 1:
-                _undetermined(
-                    pair,
-                    f"药品对（{pair[0]}/{pair[1]}）在同一库内命中多条不一致的规则，未判定",
-                    "核对同一库内该药对的规则版本与生效区间",
+                if ranked:
+                    top_priority = meta.get(ranked[0][0], {}).get("priority", DEFAULT_PRIORITY)
+                    tops = [lib for lib, _ in ranked
+                            if meta.get(lib, {}).get("priority", DEFAULT_PRIORITY) == top_priority]
+                    if len(tops) > 1:
+                        _undetermined(
+                            pair,
+                            f"药品对（{pair[0]}/{pair[1]}）命中多个同优先级 DDI 库，未判定",
+                            "为这些库声明不同的库优先级（ddi_library.priority），或人工裁定采用哪一库",
+                        )
+                        continue
+                # 跨库分级不一致 → 取**更保守的一侧**（CR-1，R7-B7）
+                rule = _most_severe(per_library, meta)
+                if rule is None:
+                    _undetermined(
+                        pair,
+                        f"药品对（{pair[0]}/{pair[1]}）的规则无法确定严重程度，未判定",
+                        "核对规则行的严重程度取值",
+                    )
+                    continue
+                if not (rule.mechanism or "").strip():
+                    # HB-4：缺依据原文即不出线索
+                    _undetermined(
+                        pair,
+                        f"药品对（{pair[0]}/{pair[1]}）的规则缺少机制原文，依据不全，未判定",
+                        "补录该规则的机制描述与来源出处",
+                    )
+                    continue
+                conflict_note = ""
+                if len(per_library) > 1:
+                    severities = {lib: r.severity for lib, r in per_library.items()}
+                    if len(set(severities.values())) > 1:
+                        conflict_note = (
+                            "多库分级不一致，按**更保守的一侧**取值（CR-1）："
+                            + "；".join(f"{lib}={sev}" for lib, sev in sorted(severities.items()))
+                        )
+                _emit_finding(
+                    pair, rule, by_library, per_library, conflict_note, triple,
+                    resolved_drugs, clues, findings, pair_status, meta,
                 )
+                pairs_checked += 1
                 continue
-            rule = sorted(candidates, key=lambda r: (r.effective_from, r.id))[0]
+            continue
             if not (rule.mechanism or "").strip():
                 # HB-4：缺原文即不出线索
                 _undetermined(
@@ -274,59 +408,24 @@ def evaluate_ddi(
                 )
                 continue
             group, confidence = SEVERITY_PROFILE.get(rule.severity, (GROUP_ADVISORY, 0.6))
-            finding = DdiFinding(
-                drug_a=pair[0], drug_b=pair[1], severity=rule.severity,
-                mechanism=rule.mechanism, management=rule.management,
-                library_version=rule.library_version, source_ref=rule.source_ref,
-                rule_id=rule.id,
-                effective_from=rule.effective_from, effective_to=rule.effective_to,
-                all_libraries=tuple(sorted(by_library)),
-                evidence_version=_evidence_version(rule.library_version, meta.get(rule.library_version)),
-            )
-            findings.append(finding)
-            pairs_checked += 1
-            pair_status[finding.subject_ref] = "checked"
-            clues.append({
-                "category": DRUG_INTERACTION,
-                "rule_code": RULE_INTERACTION,
-                "group": group,
-                "subject_type": SUBJECT_DRUG_PAIR,
-                "subject_ref": finding.subject_ref,
-                "quote": (rule.mechanism or "")[:300],
-                "source_ref": rule.source_ref or f"ddi_rule（DDI 库 {rule.library_version}）",
-                "version_triple": triple,
-                "evidence_version": finding.evidence_version,
-                "confidence": confidence,
-                "undetermined_reason": None,
-                "detail": {
-                    "drug_a": pair[0],
-                    "drug_b": pair[1],
-                    "severity": rule.severity,
-                    "mechanism": rule.mechanism,
-                    "management": rule.management,
-                    "library_version": rule.library_version,
-                    "all_libraries": list(finding.all_libraries),
-                    "chosen_library": rule.library_version,
-                    "rule_id": rule.id,
-                    "effective_from": rule.effective_from.isoformat(),
-                    "effective_to": rule.effective_to.isoformat(),
-                    "field": "ddi_rule.mechanism",
-                    "granularity": "按通用名匹配，未区分剂型（R6-Q1）",
-                    "rx_refs": [rx for rx, name in resolved_drugs
-                                if name in (pair[0], pair[1])],
-                },
-            })
-            continue
 
         # 没有规则：区分"库覆盖了且确实没有"与"库没覆盖"
-        in_scope = [
+        in_scope_by_rules = [
             lib for lib in libraries
             if pair[0] in covered.get(lib, set()) and pair[1] in covered.get(lib, set())
             and pair[0] in corroborated.get(lib, set()) and pair[1] in corroborated.get(lib, set())
         ]
-        if in_scope:
+        # 库声明"覆盖完整"时，"范围内且无规则"就是"已核无相互作用"（R7-Q4 ①）
+        in_scope_by_declaration = [
+            lib for lib in libraries
+            if meta.get(lib, {}).get("coverage_complete")
+            and pair[0] in covered.get(lib, set()) and pair[1] in covered.get(lib, set())
+        ]
+        if in_scope_by_rules or in_scope_by_declaration:
             pairs_checked += 1
             pair_status[f"{pair[0]}+{pair[1]}"] = "checked"
+            if in_scope_by_declaration and not in_scope_by_rules:
+                declared_checked += 1
             continue
         _undetermined(
             pair,
@@ -340,6 +439,7 @@ def evaluate_ddi(
         "pairs_total": pairs_total,
         "pairs_checked": pairs_checked,
         "pairs_undetermined": pairs_total - pairs_checked,
+        "pairs_checked_by_declaration": declared_checked,
         "undetermined_pairs": undetermined_pairs,
         "pair_status": pair_status,
         "reasons": reasons,

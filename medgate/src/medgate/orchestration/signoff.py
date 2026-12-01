@@ -1,27 +1,35 @@
-"""双岗签核与留痕（增量 1.11）。
+"""双岗签核与留痕（增量 1.11；第 7 轮评审修订版）。
 
 对应 PRD 6.6 FR-GATE-01~07、8.5 状态机、8.7 硬阻断、11.5 留痕审计。
 
-三条硬纪律：
+第 7 轮评审指出的根因，这一版改在根上：
 
-  1. **双岗齐备才能归档**（HB-6）：费用侧线索由医保办签核、用药侧线索由药师签核，
-     同一角色不得签另一侧（HB-9）。任一岗未签 → 状态停在 G1_PENDING，
-     `can_archive()` 返回不允许。
-  2. **签核记录六要素齐备**（HB-11 / FR-GATE-03）：签核人、角色、时间、结论、
-     理由、**所依据的线索集合版本快照**。缺任一项 → 拒绝签核（写入前校验），
-     不接受"先签了再说"。
-  3. **驳回即整件挂起**（PRD 8.5 G1_REJECTED）：一方驳回，另一方的待办同步失效；
-     升级（escalate）也**不放行**（DG-9）。
+  R7-B1 **归档门形同虚设**：此前"有没有该侧线索"决定"要不要该侧签核"，
+         于是①跨闸门冲突无人裁决也能归档 ②只有一侧线索时单岗签完即归档
+         ③闸门执行失败的一侧因为没产出线索而自动免签。
+         现在：归档**必须** cost + drug 两岗都签；跨闸门冲突必须双岗各签一次
+         才算裁决；带降级标记的案件未经人工确认不得归档；
+         并按 FR-GATE-06 校验证据引用的四要素齐备。
+  R7-B2 **签核没有状态守卫**：申诉期间、驳回后仍可签核，且会改写状态。
+         现在：G1_REJECTED / APPEALED / APPEAL_PACKET / G2_PENDING /
+         ARCHIVING / ARCHIVED 状态下拒绝签核。
+  R7-B3 **驳回 → 退回 → 重提整条路径不成立**：现在有轮次（round），
+         `reopen_case()` 开新一轮，旧轮次签核保留但不参与归档判定；
+         已签核的案件不得直接 `open_case` 覆盖卷宗。
+  R7-B4 **"含代签"没实现**：此前只比对调用方自报的 role。
+         现在签核人必须**在资格表里登记了该角色**（或由调用方注入 Principal），
+         且**同一自然人不得签两岗**（FR-GATE-01）。
 
-留痕：每次签核/驳回/升级都写一条审计事件（PRD 8.11），
+留痕：每次签核 / 驳回 / 升级 / 拒绝都写一条审计事件（PRD 8.11），
 签核记录与审计事件**只追加、不修改**（PRD 11.5）。
 """
 
 from __future__ import annotations
 
 import json
-from datetime import datetime
-from typing import Any
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Callable
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -39,16 +47,23 @@ from ..codes import (
     SIGNOFF_REJECT,
 )
 from ..models import (
+    CASE_APPEALED,
+    CASE_APPEAL_PACKET,
+    CASE_ARCHIVED,
+    CASE_ARCHIVING,
     CASE_G1_BOTH_SIGNED,
     CASE_G1_COST_SIGNED,
     CASE_G1_DRUG_SIGNED,
     CASE_G1_PENDING,
     CASE_G1_REJECTED,
+    CASE_G2_PENDING,
     CASE_REVIEWING,
     GATE_COST,
+    GATE_CROSS,
     GATE_DRUG,
     AuditEvent,
     CaseRecord,
+    SignerRegistry,
     SignoffRecord,
 )
 
@@ -57,12 +72,39 @@ GATE_ROLE = {
     GATE_COST: ROLE_COST_REVIEWER,
     GATE_DRUG: ROLE_CLINICAL_PHARMACIST,
 }
+# 跨闸门冲突由两个岗位**各签一次**才算裁决完成
+CROSS_GATE = GATE_CROSS
+CROSS_ROLES = (ROLE_COST_REVIEWER, ROLE_CLINICAL_PHARMACIST)
+
+# 禁止签核的状态（R7-B2）
+_SIGN_FORBIDDEN_STATES = {
+    CASE_G1_REJECTED: "已驳回（整件挂起），须先退回医师修改后重提",
+    CASE_APPEALED: "申诉期间原结论冻结",
+    CASE_APPEAL_PACKET: "申诉复核中",
+    CASE_G2_PENDING: "申诉待复议签核",
+    CASE_ARCHIVING: "已进入归档",
+    CASE_ARCHIVED: "已归档（不可再签）",
+}
+
+# 归档前必须齐备的证据四要素（FR-GATE-06 / HB-4）
+_EVIDENCE_FIELDS = ("rule_id", "quote", "source_ref", "version_triple")
 
 _SIGNED_EVENT = {
     SIGNOFF_AGREE: EVENT_HUMAN_SIGNED,
     SIGNOFF_REJECT: EVENT_HUMAN_REJECTED,
     SIGNOFF_ESCALATE: EVENT_HUMAN_ESCALATED,
 }
+
+NotificationSink = Callable[[dict[str, Any]], None]
+
+
+@dataclass(frozen=True)
+class Principal:
+    """签核人身份上下文（权限模型接入后的注入形式，R7-Q3 ①）。"""
+
+    actor: str
+    roles: tuple[str, ...]
+    source: str = "injected"
 
 
 def _now() -> datetime:
@@ -82,23 +124,85 @@ def _audit(session: Session, case_id: str, event_type: str, payload: dict[str, A
     return event
 
 
-def open_case(session: Session, case_result, raw_case: dict[str, Any] | None = None) -> CaseRecord:
+def _actor_roles(session: Session, actor: str) -> list[str]:
+    """签核人在资格表里登记的角色。"""
+    rows = session.scalars(
+        select(SignerRegistry).where(SignerRegistry.actor == actor)
+    ).all()
+    return [row.role for row in rows]
+
+
+def register_signer(
+    session: Session,
+    actor: str,
+    role: str,
+    *,
+    source_ref: str | None = None,
+) -> dict[str, Any]:
+    """登记签核人资格（HB-9「含代签」落地的最小入口，R7-B4）。
+
+    权限模型（PRD 8.8 / 9.8）接入前，资格来自这张登记表；接入后由调用方
+    注入 `Principal`，本表可退役。
+    """
+    if not actor or not role:
+        return {"ok": False, "reason": "签核人与角色都不得为空"}
+    exists = session.scalars(
+        select(SignerRegistry).where(
+            SignerRegistry.actor == actor, SignerRegistry.role == role
+        )
+    ).first()
+    if exists is not None:
+        return {"ok": True, "created": False}
+    session.add(SignerRegistry(actor=actor, role=role, source_ref=source_ref))
+    session.flush()
+    return {"ok": True, "created": True}
+
+
+def open_case(
+    session: Session,
+    case_result,
+    raw_case: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """受理一个编排结果，建立案件记录与 handoff 快照。
 
-    案件进入 **G1_PENDING**（等待双岗签核）；没有需要人工闸门时停在 REVIEWING。
+    案件进入 **G1_PENDING**（等待双岗签核）。
+    **已签核的案件不得直接重开**（R7-B3）：否则旧签核记录声称的"所依据线索快照"
+    会与卷宗当前内容脱节。已签核的件要走 `reopen_case()` 开新一轮。
     """
     version = case_result.version_key or {}
-    record = session.scalars(
+    existing = session.scalars(
         select(CaseRecord).where(CaseRecord.case_id == case_result.case_id)
     ).first()
-    if record is None:
+    if existing is not None:
+        signed = session.scalars(
+            select(SignoffRecord).where(
+                SignoffRecord.case_id == case_result.case_id
+            )
+        ).all()
+        if signed:
+            return {
+                "ok": False,
+                "reason": "该案件已有签核记录，不得直接重开；请走 reopen_case() 开新一轮",
+                "case_id": case_result.case_id,
+                "round": existing.round,
+            }
+        record = existing
+    else:
         record = CaseRecord(case_id=case_result.case_id, created_at=_now())
         session.add(record)
+
     record.region = version.get("region")
+    service_date = version.get("service_date")
+    if service_date:
+        from datetime import date as _date
+        try:
+            record.service_date = _date.fromisoformat(str(service_date))
+        except ValueError:
+            record.service_date = None
     record.catalog_version = version.get("catalog_version")
-    record.version_triple = version.get("catalog_version") and (
-        f"{version.get('catalog_effective_from')}~{version.get('catalog_effective_to')}"
-        f"@{version.get('catalog_version')}"
+    # 版本三元组直接取版本键的（本地拼装过 None 会与回放对不上，R7-S5）
+    record.version_triple = version.get("version_triple") or (
+        f"?~?@{version.get('catalog_version')}" if version.get("catalog_version") else None
     )
     record.handoff_json = _dump(case_result.handoff)
     if raw_case is not None:
@@ -108,41 +212,76 @@ def open_case(session: Session, case_result, raw_case: dict[str, Any] | None = N
     record.audit_ref = case_result.audit_ref
     record.updated_at = _now()
     if not record.status or record.status == CASE_REVIEWING:
-        # 新建时 status 属性尚未落库（列默认值在 INSERT 时才生效），要用属性判断
-        record.status = CASE_G1_PENDING if case_result.gate_requirements else CASE_REVIEWING
+        record.status = CASE_G1_PENDING
+    _sync_pending_actions(session, record)
     session.flush()
     _audit(session, record.case_id, "case.opened", {
         "status": record.status,
+        "round": record.round,
         "audit_ref": record.audit_ref,
-        "gate_requirements": [g for g in case_result.gate_requirements],
+        "gate_requirements": list(case_result.gate_requirements),
         "conflict_count": len(case_result.conflicts),
     })
     session.flush()
-    return record
+    return {"ok": True, "case_id": record.case_id, "round": record.round,
+            "status": record.status}
+
+
+def reopen_case(
+    session: Session,
+    case_id: str,
+    *,
+    reason: str,
+    actor: str | None = None,
+) -> dict[str, Any]:
+    """R7-B3：驳回 → 退回医师 → 改后重提。开**新一轮**，旧签核保留但不参与归档。"""
+    record = session.scalars(
+        select(CaseRecord).where(CaseRecord.case_id == case_id)
+    ).first()
+    if record is None:
+        return {"ok": False, "reason": f"案件 {case_id} 不存在"}
+    if not reason:
+        return {"ok": False, "reason": "重提必须写明原因"}
+    old_round = record.round
+    record.round = old_round + 1
+    record.status = CASE_G1_PENDING
+    record.updated_at = _now()
+    record.degradation_ack = None
+    session.flush()
+    _audit(session, case_id, "case.reopened", {
+        "from_round": old_round, "to_round": record.round,
+        "reason": reason, "actor": actor,
+    })
+    session.flush()
+    return {"ok": True, "round": record.round, "status": record.status}
+
+
+def _handoff_of(record: CaseRecord) -> dict[str, Any]:
+    try:
+        return json.loads(record.handoff_json or "{}")
+    except json.JSONDecodeError:
+        return {}
 
 
 def _required_roles(record: CaseRecord) -> dict[str, str]:
-    """该案件需要哪几个闸门、各由谁签（来自 handoff 的 gate_requirements）。"""
-    try:
-        handoff = json.loads(record.handoff_json or "{}")
-    except json.JSONDecodeError:
-        return {}
-    out: dict[str, str] = {}
-    for item in handoff.get("gate_requirements") or []:
-        gate = item.get("gate")
-        role = item.get("role")
-        # 只收"可单独签核"的闸门；cross 是双岗共同判断，不是一张签核单
-        if gate in GATE_ROLE and role:
-            out[gate] = role
-    return out
+    """需要哪几个闸门、各由谁签。
+
+    **不按线索推导**（R7-B1）：两岗都必须签——"这一侧没线索"不等于
+    "这一侧不用审"。跨闸门冲突存在时，还要两岗各签一次 cross 才算裁决。
+    """
+    required: dict[str, str] = {
+        GATE_COST: GATE_ROLE[GATE_COST],
+        GATE_DRUG: GATE_ROLE[GATE_DRUG],
+    }
+    handoff = _handoff_of(record)
+    if handoff.get("cross_gate_flags"):
+        required[CROSS_GATE] = " + ".join(CROSS_ROLES)
+    return required
 
 
 def _clue_snapshot(record: CaseRecord) -> dict[str, Any]:
     """所依据的线索集合版本快照（签核记录六要素之一）。"""
-    try:
-        handoff = json.loads(record.handoff_json or "{}")
-    except json.JSONDecodeError:
-        handoff = {}
+    handoff = _handoff_of(record)
     return {
         "clue_ids": list(handoff.get("clue_ids") or []),
         "version_key": handoff.get("version_key") or {},
@@ -160,11 +299,14 @@ def sign(
     conclusion: str,
     reason: str,
     clue_snapshot: dict[str, Any] | None = None,
+    covers: list[str] | None = None,
+    principal: Principal | None = None,
+    notification_sink: NotificationSink | None = None,
 ) -> dict[str, Any]:
     """签核一个闸门。
 
     返回 {"ok": bool, "status": ..., "reason": ..., "hard_block": ...}。
-    任一硬阻断（HB-9 角色不符 / HB-11 六要素不齐）→ 拒绝签核并写审计事件。
+    硬阻断：角色不符 / 含代签（HB-9）、六要素不齐（HB-11）、状态不允许签（R7-B2）。
     """
     record = session.scalars(
         select(CaseRecord).where(CaseRecord.case_id == case_id)
@@ -173,27 +315,93 @@ def sign(
         return {"ok": False, "status": "", "reason": f"案件 {case_id} 不存在",
                 "hard_block": None}
 
-    required = _required_roles(record)
-    expected_role = required.get(gate) or GATE_ROLE.get(gate)
-    if expected_role and role != expected_role:
-        # HB-9：签核人角色与闸门要求不符（含代签）
+    # --- 状态守卫（R7-B2）---
+    if record.status in _SIGN_FORBIDDEN_STATES:
+        reason_text = _SIGN_FORBIDDEN_STATES[record.status]
         _audit(session, case_id, "human.gate.denied", {
-            "gate": gate, "role": role, "expected_role": expected_role,
-            "actor": actor, "hard_block": HB_SIGNOFF_ROLE,
+            "gate": gate, "actor": actor, "status": record.status,
+            "reason": reason_text, "hard_block": "STATE",
+        })
+        session.flush()
+        return {"ok": False, "status": record.status, "reason": reason_text,
+                "hard_block": "STATE"}
+
+    # --- 闸门与角色（HB-9）---
+    if gate in GATE_ROLE:
+        expected_role = GATE_ROLE[gate]
+        if role != expected_role:
+            _audit(session, case_id, "human.gate.denied", {
+                "gate": gate, "role": role, "expected_role": expected_role,
+                "actor": actor, "hard_block": HB_SIGNOFF_ROLE,
+            })
+            session.flush()
+            return {"ok": False, "status": record.status,
+                    "reason": f"该闸门须由「{expected_role}」签核，本次签核角色为「{role}」",
+                    "hard_block": HB_SIGNOFF_ROLE}
+    elif gate == CROSS_GATE:
+        if role not in CROSS_ROLES:
+            _audit(session, case_id, "human.gate.denied", {
+                "gate": gate, "role": role, "actor": actor,
+                "hard_block": HB_SIGNOFF_ROLE,
+            })
+            session.flush()
+            return {"ok": False, "status": record.status,
+                    "reason": f"跨闸门裁决须由「{' / '.join(CROSS_ROLES)}」签核",
+                    "hard_block": HB_SIGNOFF_ROLE}
+    else:
+        return {"ok": False, "status": record.status,
+                "reason": f"未知闸门 {gate}", "hard_block": HB_SIGNOFF_ROLE}
+
+    # --- 签核人资格与代签（R7-B4）---
+    if principal is not None:
+        actor_roles = list(principal.roles)
+        if principal.actor != actor:
+            return {"ok": False, "status": record.status,
+                    "reason": "签核人与注入的 Principal 不一致", "hard_block": HB_SIGNOFF_ROLE}
+    else:
+        actor_roles = _actor_roles(session, actor)
+    if role not in actor_roles:
+        _audit(session, case_id, "human.gate.denied", {
+            "gate": gate, "actor": actor, "role": role,
+            "actor_roles": actor_roles, "hard_block": HB_SIGNOFF_ROLE,
         })
         session.flush()
         return {"ok": False, "status": record.status,
-                "reason": f"该闸门须由「{expected_role}」签核，本次签核角色为「{role}」",
+                "reason": f"签核人「{actor}」未登记「{role}」资格（不得代签）",
                 "hard_block": HB_SIGNOFF_ROLE}
 
-    # 所依据的线索集合版本快照：未显式传入时取案件 handoff 里的那一版
+    round_no = record.round or 1
+    current = session.scalars(
+        select(SignoffRecord).where(
+            SignoffRecord.case_id == case_id,
+            SignoffRecord.round == round_no,
+        )
+    ).all()
+    # 同一自然人不得签两岗（FR-GATE-01）
+    # cross 是"双岗共同裁决"，由同一批人签，不受两岗互斥约束
+    other_gates = sorted({
+        row.gate for row in current
+        if row.actor == actor and row.gate != gate
+        and row.gate in (GATE_COST, GATE_DRUG) and gate in (GATE_COST, GATE_DRUG)
+    })
+    if other_gates:
+        _audit(session, case_id, "human.gate.denied", {
+            "gate": gate, "actor": actor, "other_gates": other_gates,
+            "hard_block": HB_SIGNOFF_ROLE,
+        })
+        session.flush()
+        return {"ok": False, "status": record.status,
+                "reason": f"签核人「{actor}」本轮已签 {'/'.join(other_gates)}，"
+                          "同一自然人不得签两岗（FR-GATE-01）",
+                "hard_block": HB_SIGNOFF_ROLE}
+
+    # --- 六要素（HB-11）---
     snapshot = clue_snapshot or _clue_snapshot(record)
     missing = [f for f, v in (("签核人", actor), ("角色", role), ("结论", conclusion),
                               ("理由", reason)) if not v]
     if not snapshot:
         missing.append("所依据的线索集合版本快照")
     if missing:
-        # HB-11：六要素不齐 → 不接受签核
         _audit(session, case_id, "human.gate.denied", {
             "gate": gate, "actor": actor, "missing": missing,
             "hard_block": HB_SIGNOFF_FIELDS,
@@ -206,38 +414,46 @@ def sign(
     existing = session.scalars(
         select(SignoffRecord).where(
             SignoffRecord.case_id == case_id,
+            SignoffRecord.round == round_no,
             SignoffRecord.gate == gate,
             SignoffRecord.role == role,
         )
     ).first()
     if existing is not None:
         _audit(session, case_id, "human.gate.denied", {
-            "gate": gate, "role": role, "actor": actor,
-            "reason": "该闸门已签核，签核记录不可修改（追加写）",
+            "gate": gate, "role": role, "actor": actor, "round": round_no,
+            "reason": "该闸门本轮已签核，签核记录不可修改（追加写）",
         })
         session.flush()
         return {"ok": False, "status": record.status,
-                "reason": "该闸门已签核，签核记录只追加不可改", "hard_block": None}
+                "reason": "该闸门本轮已签核，签核记录只追加不可改", "hard_block": None}
 
     session.add(SignoffRecord(
-        case_id=case_id, gate=gate, role=role, actor=actor,
+        case_id=case_id, round=round_no, gate=gate, role=role, actor=actor,
         conclusion=conclusion, reason=reason,
-        clue_snapshot=_dump(snapshot), version_triple=record.version_triple,
+        clue_snapshot=_dump(snapshot),
+        covers_json=_dump(list(covers)) if covers else None,
+        version_triple=record.version_triple,
         created_at=_now(),
     ))
     record.updated_at = _now()
 
     if conclusion == SIGNOFF_REJECT:
         record.status = CASE_G1_REJECTED           # 整件挂起（PRD 8.5）
+        _notify(notification_sink, {
+            "type": "signoff.rejected", "case_id": case_id, "gate": gate,
+            "role": role, "actor": actor, "reason": reason,
+            "note": "一方驳回即整件挂起，另一方待办失效（FR-GATE-02）",
+        })
     elif conclusion == SIGNOFF_ESCALATE:
         record.status = CASE_G1_PENDING             # 升级但**不放行**（DG-9）
+        record.escalated_at = _now()
+        _notify(notification_sink, {
+            "type": "signoff.escalated", "case_id": case_id, "gate": gate,
+            "role": role, "actor": actor, "reason": reason,
+        })
     else:
-        signed_gates = {
-            row.gate for row in session.scalars(
-                select(SignoffRecord).where(SignoffRecord.case_id == case_id)
-            ).all()
-        }
-        signed_gates.add(gate)
+        signed_gates = {row.gate for row in current} | {gate}
         if GATE_COST in signed_gates and GATE_DRUG in signed_gates:
             record.status = CASE_G1_BOTH_SIGNED
         elif gate == GATE_COST:
@@ -246,13 +462,64 @@ def sign(
             record.status = CASE_G1_DRUG_SIGNED
         else:
             record.status = CASE_G1_PENDING
+        _notify(notification_sink, {
+            "type": "signoff.signed", "case_id": case_id, "gate": gate,
+            "role": role, "actor": actor,
+            "pending": _pending_gates(session, record),
+        })
 
+    _sync_pending_actions(session, record)
     _audit(session, case_id, _SIGNED_EVENT.get(conclusion, EVENT_HUMAN_SIGNED), {
         "gate": gate, "role": role, "actor": actor, "result": conclusion,
-        "status": record.status, "reason": reason,
+        "status": record.status, "reason": reason, "round": round_no,
+        "covers": list(covers) if covers else None,
     })
     session.flush()
-    return {"ok": True, "status": record.status, "reason": "", "hard_block": None}
+    return {"ok": True, "status": record.status, "reason": "", "hard_block": None,
+            "round": round_no}
+
+
+def _notify(sink: NotificationSink | None, payload: dict[str, Any]) -> None:
+    """通知出口（FR-GATE-02 双向提醒 / DG-9 超时升级的挂载点）。
+
+    没挂 sink 时只写审计事件——但**入口存在**：接上通知系统即可生效。
+    """
+    if sink is not None:
+        sink(payload)
+
+
+def _sync_pending_actions(session: Session, record: CaseRecord) -> None:
+    """把"谁还要签、到期时间"落到案件记录（FR-GATE-02 双向提醒 / DG-9 超时升级的载体）。"""
+    due_days = 1
+    actions = [
+        {"gate": item["gate"], "role": item["role"],
+         "due_at": (_now() + timedelta(days=due_days)).isoformat(),
+         "action": "签核"}
+        for item in _pending_gates(session, record)
+    ]
+    record.pending_actions_json = _dump(actions)
+    session.flush()
+
+
+def _pending_gates(session: Session, record: CaseRecord) -> list[dict[str, Any]]:
+    required = _required_roles(record)
+    signed = {
+        (row.gate, row.role) for row in session.scalars(
+            select(SignoffRecord).where(
+                SignoffRecord.case_id == record.case_id,
+                SignoffRecord.round == (record.round or 1),
+            )
+        ).all()
+    }
+    pending: list[dict[str, Any]] = []
+    for gate, role in required.items():
+        if gate == CROSS_GATE:
+            for one in CROSS_ROLES:
+                if (gate, one) not in signed:
+                    pending.append({"gate": gate, "role": one})
+        elif (gate, role) not in signed:
+            pending.append({"gate": gate, "role": role})
+    return pending
 
 
 def case_status(session: Session, case_id: str) -> dict[str, Any]:
@@ -262,30 +529,30 @@ def case_status(session: Session, case_id: str) -> dict[str, Any]:
     ).first()
     if record is None:
         return {"found": False, "status": "", "signed": {}, "pending": [], "archivable": False}
+    round_no = record.round or 1
     signoffs = session.scalars(
-        select(SignoffRecord).where(SignoffRecord.case_id == case_id).order_by(SignoffRecord.id)
+        select(SignoffRecord).where(
+            SignoffRecord.case_id == case_id,
+            SignoffRecord.round == round_no,
+        ).order_by(SignoffRecord.id)
     ).all()
     signed = {row.gate: row.role for row in signoffs}
-    required = _required_roles(record)
-    pending = [
-        {"gate": gate, "role": role}
-        for gate, role in required.items()
-        if gate not in signed
-    ]
     archive = can_archive(session, case_id)
     return {
         "found": True,
         "status": record.status,
+        "round": round_no,
         "version_triple": record.version_triple,
         "audit_ref": record.audit_ref,
         "signed": signed,
-        "required": required,
-        "pending": pending,
+        "required": _required_roles(record),
+        "pending": _pending_gates(session, record),
         "signoffs": [
             {
                 "gate": row.gate, "role": row.role, "actor": row.actor,
                 "conclusion": row.conclusion, "reason": row.reason,
                 "clue_snapshot": row.clue_snapshot,
+                "covers": row.covers_json,
                 "version_triple": row.version_triple,
                 "created_at": row.created_at.isoformat(),
             }
@@ -297,24 +564,54 @@ def case_status(session: Session, case_id: str) -> dict[str, Any]:
 
 
 def can_archive(session: Session, case_id: str) -> dict[str, Any]:
-    """归档前校验（HB-6 + HB-11 + FR-GATE-06）。"""
+    """归档前校验（HB-6 + HB-11 + FR-GATE-06）。
+
+    四道闸门，缺一不可：
+      ① cost + drug **两岗都有签核记录**（不按线索推导，R7-B1）；
+      ② 存在跨闸门冲突时，两岗各签一次 cross，冲突才算裁决；
+      ③ 带降级标记（degradation_flags / GATE_ERROR）的案件须人工确认过降级；
+      ④ handoff 的证据引用四要素齐备（FR-GATE-06）。
+    """
     record = session.scalars(
         select(CaseRecord).where(CaseRecord.case_id == case_id)
     ).first()
     if record is None:
         return {"allowed": False, "reason": f"案件 {case_id} 不存在", "hard_block": None}
+    round_no = record.round or 1
     signoffs = session.scalars(
-        select(SignoffRecord).where(SignoffRecord.case_id == case_id)
+        select(SignoffRecord).where(
+            SignoffRecord.case_id == case_id,
+            SignoffRecord.round == round_no,
+        )
     ).all()
-    required = _required_roles(record)
     signed_gates = {row.gate for row in signoffs}
-    missing_gates = [gate for gate in required if gate not in signed_gates]
+    signed_cross = {row.role for row in signoffs if row.gate == CROSS_GATE}
+
+    missing_gates = [g for g in (GATE_COST, GATE_DRUG) if g not in signed_gates]
     if missing_gates:
         return {
             "allowed": False,
             "reason": "双岗签核未齐备：" + "、".join(missing_gates) + "（HB-6）",
             "hard_block": "HB-6",
         }
+
+    handoff = _handoff_of(record)
+    conflicts = handoff.get("cross_gate_flags") or []
+    if conflicts and not set(CROSS_ROLES) <= signed_cross:
+        return {
+            "allowed": False,
+            "reason": f"跨闸门冲突 {len(conflicts)} 处未裁决，两岗须各签一次 cross（HB-6）",
+            "hard_block": "HB-6",
+        }
+
+    degradation = handoff.get("degradation_flags") or []
+    if degradation and not record.degradation_ack:
+        return {
+            "allowed": False,
+            "reason": "案件带降级标记，须人工确认降级后方可归档（DG-1/DG-2）",
+            "hard_block": "HB-6",
+        }
+
     incomplete = [
         row.gate for row in signoffs
         if not (row.actor and row.role and row.conclusion and row.reason and row.clue_snapshot)
@@ -325,10 +622,51 @@ def can_archive(session: Session, case_id: str) -> dict[str, Any]:
             "reason": "签核记录六要素不齐：" + "、".join(incomplete) + "（HB-11）",
             "hard_block": "HB-11",
         }
+
+    bad_refs = [
+        ref for ref in (handoff.get("evidence_refs") or [])
+        if any(not (ref.get(field) or "").strip() for field in _EVIDENCE_FIELDS)
+    ]
+    if bad_refs:
+        return {
+            "allowed": False,
+            "reason": f"证据包不完整：{len(bad_refs)} 条线索缺出处/版本（FR-GATE-06 / HB-4）",
+            "hard_block": "HB-4",
+        }
     return {"allowed": True, "reason": "", "hard_block": None}
 
 
-def escalate(session: Session, case_id: str, *, actor: str, role: str, reason: str) -> dict[str, Any]:
+def acknowledge_degradation(
+    session: Session, case_id: str, *, actor: str, reason: str
+) -> dict[str, Any]:
+    """人工确认降级（带降级标记的案件归档前的必经一步，R7-B1③）。"""
+    record = session.scalars(
+        select(CaseRecord).where(CaseRecord.case_id == case_id)
+    ).first()
+    if record is None:
+        return {"ok": False, "reason": f"案件 {case_id} 不存在"}
+    if not actor or not reason:
+        return {"ok": False, "reason": "确认降级必须记录确认人与理由"}
+    record.degradation_ack = _dump({"actor": actor, "reason": reason,
+                                    "at": _now().isoformat()})
+    record.updated_at = _now()
+    session.flush()
+    _audit(session, case_id, "case.degradation_acknowledged", {
+        "actor": actor, "reason": reason,
+    })
+    session.flush()
+    return {"ok": True}
+
+
+def escalate(
+    session: Session,
+    case_id: str,
+    *,
+    actor: str,
+    role: str,
+    reason: str,
+    notification_sink: NotificationSink | None = None,
+) -> dict[str, Any]:
     """签核超时 / 无资格时的升级（FR-GATE-05 / DG-9）：升级但**不放行**。"""
     record = session.scalars(
         select(CaseRecord).where(CaseRecord.case_id == case_id)
@@ -336,11 +674,17 @@ def escalate(session: Session, case_id: str, *, actor: str, role: str, reason: s
     if record is None:
         return {"ok": False, "reason": f"案件 {case_id} 不存在"}
     record.updated_at = _now()
+    record.escalated_at = _now()
+    session.flush()
     _audit(session, case_id, EVENT_HUMAN_ESCALATED, {
         "actor": actor, "role": role, "reason": reason, "status": record.status,
         "note": "升级不放行（DG-9）",
     })
     session.flush()
+    _notify(notification_sink, {
+        "type": "signoff.escalated", "case_id": case_id, "role": role,
+        "actor": actor, "reason": reason,
+    })
     return {"ok": True, "status": record.status, "reason": reason}
 
 

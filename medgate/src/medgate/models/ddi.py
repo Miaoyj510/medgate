@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from sqlalchemy import Date, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base
@@ -62,6 +62,9 @@ class DdiLibrary(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     library_version: Mapped[str] = mapped_column(String(32))
     priority: Mapped[int] = mapped_column(Integer, default=100)
+    # 覆盖完整性声明：True = 该库对 ddi_scope 里的药**确实查过且无相互作用**；
+    # False/None = 只能说"库里提到过这个药"，不能说"它没有相互作用"（R7-Q4）。
+    coverage_complete: Mapped[bool] = mapped_column(Boolean, default=False)
     source_ref: Mapped[str | None] = mapped_column(String(256))
     effective_from: Mapped[date | None] = mapped_column(Date)
     effective_to: Mapped[date | None] = mapped_column(Date)

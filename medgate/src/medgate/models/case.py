@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from sqlalchemy import Date, DateTime, Index, String, Text, UniqueConstraint
+from sqlalchemy import Date, DateTime, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base
@@ -44,7 +44,11 @@ GATE_CROSS = "cross"
 
 
 class CaseRecord(Base):
-    """一件业务件（及其版本快照与 handoff）。"""
+    """一件业务件（及其版本快照与 handoff）。
+
+    `round` 是**重提轮次**（R7-B3）：驳回 → 退回医师 → 改后重提会开新一轮，
+    旧轮次的签核记录**保留**（追加写不可改），但归档只看当前轮次。
+    """
 
     __tablename__ = "case_record"
     __table_args__ = (UniqueConstraint("case_id", name="uq_case_record"),)
@@ -56,33 +60,64 @@ class CaseRecord(Base):
     catalog_version: Mapped[str | None] = mapped_column(String(32))
     version_triple: Mapped[str | None] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(32), default=CASE_REVIEWING)
-    handoff_json: Mapped[str | None] = mapped_column(Text)
-    raw_json: Mapped[str | None] = mapped_column(Text)        # 原始记录（证据包第一层）   # 快照：JSON
+    round: Mapped[int] = mapped_column(Integer, default=1)
+    handoff_json: Mapped[str | None] = mapped_column(Text)      # 快照：JSON
+    raw_json: Mapped[str | None] = mapped_column(Text)          # 原始记录（证据包第一层）
     coverage_json: Mapped[str | None] = mapped_column(Text)
     audit_ref: Mapped[str | None] = mapped_column(String(128))
+    pending_actions_json: Mapped[str | None] = mapped_column(Text)  # 待办与到期（FR-GATE-02/DG-9）
+    escalated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    degradation_ack: Mapped[str | None] = mapped_column(Text)   # 降级经人工确认
     created_at: Mapped[datetime] = mapped_column(DateTime)
     updated_at: Mapped[datetime] = mapped_column(DateTime)
 
 
 class SignoffRecord(Base):
-    """一条签核记录（六要素齐备，PRD FR-GATE-03 / HB-11）。"""
+    """一条签核记录（六要素齐备，PRD FR-GATE-03 / HB-11）。
+
+    唯一键含**轮次**：重提后同一岗位可以再签一次，旧记录保留但不参与归档判定。
+    `covers_json` 记录签核人声明"我只处置这几条线索"（R7-Q2 ①）。
+    """
 
     __tablename__ = "signoff_record"
     __table_args__ = (
-        UniqueConstraint("case_id", "gate", "role", name="uq_signoff_case_gate_role"),
+        UniqueConstraint("case_id", "round", "gate", "role", name="uq_signoff_case_gate_role"),
         Index("ix_signoff_case", "case_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     case_id: Mapped[str] = mapped_column(String(64))
+    round: Mapped[int] = mapped_column(Integer, default=1)
     gate: Mapped[str] = mapped_column(String(16))
     role: Mapped[str] = mapped_column(String(32))
     actor: Mapped[str] = mapped_column(String(64))
     conclusion: Mapped[str] = mapped_column(String(16))
     reason: Mapped[str] = mapped_column(Text)
     clue_snapshot: Mapped[str | None] = mapped_column(Text)  # 所依据的线索集合版本快照
+    covers_json: Mapped[str | None] = mapped_column(Text)     # 声明负责的线索子集
     version_triple: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class SignerRegistry(Base):
+    """签核人资格表（HB-9「含代签」的落地依据，R7-B4）。
+
+    权限模型（PRD 8.8 / 9.8）尚未接入，这里先用一张**静态登记表**兜底：
+    一个自然人登记了哪些角色，就只能签哪些闸门；两岗若是同一人，
+    由 `sign()` 额外拦截（FR-GATE-01「同一角色不得签另一侧」）。
+    """
+
+    __tablename__ = "signer_registry"
+    __table_args__ = (
+        UniqueConstraint("actor", "role", name="uq_signer_actor_role"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    actor: Mapped[str] = mapped_column(String(64))
+    role: Mapped[str] = mapped_column(String(32))
+    source_ref: Mapped[str | None] = mapped_column(String(256))
+    effective_from: Mapped[date | None] = mapped_column(Date)
+    effective_to: Mapped[date | None] = mapped_column(Date)
 
 
 class AuditEvent(Base):

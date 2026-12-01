@@ -1,16 +1,19 @@
-"""申诉复核与证据包（增量 1.12）。
+"""申诉复核与证据包（增量 1.12；第 7 轮评审修订版）。
 
 对应 PRD 6.5 FR-APPEAL-01~05、8.9 申诉回环（A1~A7）、8.7 HB-7 / HB-10。
 
-回环七步与本模块的对应：
+第 7 轮评审指出的根因，这一版改在根上：
 
-  A1 医师/科室对指定线索发起申诉（强制理由与期望处置） → `submit_appeal`
-  A2 召回申诉时点快照（禁止用最新版重算，HB-10）        → `_recall_snapshot`
-  A3 组装六层证据包（六层缺一不可，FR-APPEAL-03）        → `build_evidence_pack`
-  A4 药师/医保办复议签核（按线索类型定角色）              → `decide_appeal`
-  A5 分类结论：维持 / 撤销线索 / 修正规则 / 升级人工       → `decide_appeal`
-  A6 「修正规则」→ 走 FR-RULE-02 人工复核，不自动发布      → 只登记，不发布
-  A7 申诉记录回写卷宗（追加写）                          → 审计事件
+  R7-B5 **用药侧线索无法完成申诉**：『编码』层原先写死只从 `raw["lines"]` 里
+         匹配 `fee_line:<line_ref>`，处方与药对线索永远取不到 → 永久 HB-7 阻断。
+         现在六层按**主体类型**分支（LAYER_BUILDERS）。
+  R7-B6 **快照与 HB-10 空转**：快照的 clues_json / signoffs_json 从不写入，
+         证据包的签核轨迹是实时查库（申诉之后的补签会进包）。
+         现在：提交申诉时把当点的线索、目录条目、签核轨迹**全量固化**进快照，
+         证据包一律只读快照；HB-10 增加"依据版本是否仍可取到"的真实检查
+         （年度换版后旧目录条目被删 → 依据不可复现 → 转人工）。
+  R7-S3 提交申诉时校验 clue_id 属于该案件（输入错误不要伪装成数据缺口）。
+  R7-S4 复议签核角色必须与线索主体对口（与 HB-9 同构）。
 
 三条硬纪律：
 
@@ -92,6 +95,15 @@ def _dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
+def _load(value: str | None) -> Any:
+    if not value:
+        return None
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return None
+
+
 def submit_appeal(
     session: Session,
     *,
@@ -109,6 +121,12 @@ def submit_appeal(
     ).first()
     if record is None:
         return {"ok": False, "reason": f"案件 {case_id} 不存在"}
+    handoff = _load(record.handoff_json) or {}
+    clue_ids = list(handoff.get("clue_ids") or [])
+    if clue_ids and clue_id not in clue_ids:
+        # R7-S3：输入错误要说清楚，不要伪装成数据缺口
+        return {"ok": False, "reason": f"该线索不在此案件内（{clue_id}）"}
+
     appeal = AppealRecord(
         case_id=case_id, clue_id=clue_id, appellant_role=appellant_role,
         reason=reason, expected_action=expected_action,
@@ -118,14 +136,22 @@ def submit_appeal(
     record.status = CASE_APPEALED
     record.updated_at = _now()
     session.flush()
-    session.add(AppealSnapshot(
+
+    # 快照：把**当点**的线索、目录条目与签核轨迹全量固化（R7-B6①）
+    snapshot = AppealSnapshot(
         case_id=case_id,
         version_triple=record.version_triple,
         handoff_json=record.handoff_json,
-        clues_json=None,
-        signoffs_json=None,
+        clues_json=_dump({
+            "clues": handoff.get("evidence_refs") or [],
+            "clue_ids": clue_ids,
+            "raw": _load(record.raw_json) or {},
+            "catalog": _catalog_entries(session, _load(record.raw_json) or {}, handoff),
+        }),
+        signoffs_json=_dump(_signoff_snapshot(session, case_id)),
         created_at=_now(),
-    ))
+    )
+    session.add(snapshot)
     session.add(AuditEvent(
         case_id=case_id, event_type=EVENT_APPEAL_SUBMITTED,
         payload_json=_dump({"appeal_id": appeal.id, "clue_id": clue_id,
@@ -133,7 +159,57 @@ def submit_appeal(
         created_at=_now(),
     ))
     session.flush()
-    return {"ok": True, "appeal_id": appeal.id, "status": appeal.status}
+    return {"ok": True, "appeal_id": appeal.id, "status": appeal.status,
+            "snapshot_id": snapshot.id}
+
+
+def _signoff_snapshot(session: Session, case_id: str) -> list[dict[str, Any]]:
+    """当点的签核轨迹（固化，不实时查）。"""
+    rows = session.scalars(
+        select(SignoffRecord).where(SignoffRecord.case_id == case_id)
+        .order_by(SignoffRecord.id)
+    ).all()
+    return [
+        {"gate": row.gate, "role": row.role, "actor": row.actor,
+         "conclusion": row.conclusion, "reason": row.reason,
+         "round": row.round, "at": row.created_at.isoformat()}
+        for row in rows
+    ]
+
+
+def _catalog_entries(
+    session: Session, raw: dict[str, Any], handoff: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """当点的目录条目（通用名 / 目录版本 / 限定支付范围 / 限价公开性）。"""
+    from ..models import CatalogEntry
+
+    version = (handoff.get("version_key") or {}).get("catalog_version")
+    names = {
+        str(line.get("name")) for line in raw.get("lines", []) if line.get("name")
+    } | {
+        str(rx.get("name")) for rx in raw.get("prescriptions", []) if rx.get("name")
+    }
+    if not names or not version:
+        return []
+    rows = session.scalars(
+        select(CatalogEntry).where(
+            CatalogEntry.catalog_version == version,
+            CatalogEntry.generic_name.in_(sorted(names)),
+        )
+    ).all()
+    return [
+        {
+            "generic_name": row.generic_name,
+            "dosage_form": row.dosage_form,
+            "spec": row.spec,
+            "catalog_version": row.catalog_version,
+            "restriction_text": row.restriction_text,
+            "class_flag": row.class_flag,
+            "price_public": row.price_public,
+            "source_ref": row.source_ref,
+        }
+        for row in rows
+    ]
 
 
 def _recall_snapshot(session: Session, case_id: str) -> tuple[AppealSnapshot | None, str]:
@@ -148,6 +224,106 @@ def _recall_snapshot(session: Session, case_id: str) -> tuple[AppealSnapshot | N
     return snapshot, ""
 
 
+def _evidence_available(
+    session: Session, snapshot: AppealSnapshot, payload: dict[str, Any]
+) -> tuple[bool, list[str]]:
+    """HB-10 的真实检查：快照指向的**依据版本**现在还取得到吗？
+
+    真实场景不是"快照行不见了"（那是我们自己建的），而是**年度换版后
+    旧目录条目被删**——此时回放取不到依据，只能转人工。
+    """
+    from ..models import CatalogEntry
+
+    missing: list[str] = []
+    handoff = _load(snapshot.handoff_json) or {}
+    version = (handoff.get("version_key") or {}).get("catalog_version")
+    for entry in payload.get("catalog") or []:
+        found = session.scalars(
+            select(CatalogEntry).where(
+                CatalogEntry.catalog_version == entry.get("catalog_version"),
+                CatalogEntry.generic_name == entry.get("generic_name"),
+                CatalogEntry.spec == entry.get("spec"),
+            )
+        ).first()
+        if found is None:
+            missing.append(
+                f"目录条目 {entry.get('generic_name')}/{entry.get('spec')}"
+                f"（{entry.get('catalog_version')}）在当前库中已不可取到"
+            )
+    if version is None:
+        missing.append("快照未记录目录版本，无法确认依据可复现")
+    return (not missing), missing
+
+
+def _build_layers(payload: dict[str, Any], signoffs: list[dict[str, Any]],
+                  subject_type: str, subject_ref: str) -> dict[str, Any]:
+    """六层证据包（按主体类型分支，R7-B5）。"""
+    raw = payload.get("raw") or {}
+    clues = payload.get("clues") or []
+    clue_ids = payload.get("clue_ids") or []
+
+    # —— 原始记录 ——
+    raw_layer: dict[str, Any] = {}
+    if subject_type == "fee_line":
+        raw_layer = {"lines": raw.get("lines", []), "prescriptions": raw.get("prescriptions", [])}
+    elif subject_type == "prescription":
+        raw_layer = {"prescriptions": raw.get("prescriptions", []), "lines": raw.get("lines", [])}
+    else:
+        raw_layer = {"prescriptions": raw.get("prescriptions", []), "lines": raw.get("lines", [])}
+
+    # —— 编码（按主体类型分支）——
+    coding_layer: dict[str, Any] = {"subject_type": subject_type}
+    if subject_type == "fee_line":
+        coding_layer["line"] = next(
+            (row for row in raw.get("lines", []) if row.get("line_ref") == subject_ref), None)
+        coding_layer["chain"] = ["费用明细要素", "院内码", "医保编码", "编码库版本"]
+    elif subject_type == "prescription":
+        coding_layer["prescription"] = next(
+            (row for row in raw.get("prescriptions", [])
+             if row.get("rx_ref") == subject_ref), None)
+        coding_layer["chain"] = ["处方要素", "名称归一", "通用名", "目录条目", "说明书"]
+    else:
+        coding_layer["prescriptions"] = raw.get("prescriptions", [])
+        coding_layer["chain"] = ["处方要素", "名称归一", "药品对", "DDI 库版本"]
+
+    # —— 目录条目 ——
+    catalog_layer = {
+        "entries": payload.get("catalog") or [],
+        "version_key": payload.get("version_key") or {},
+    }
+
+    # —— 规则条款 ——
+    target = next(
+        (ref for ref in clues if ref.get("subject_ref") == subject_ref), {},
+    )
+    rule_layer = {
+        "rule_id": target.get("rule_id"),
+        "quote": target.get("quote"),
+        "source_ref": target.get("source_ref"),
+        "evidence_version": target.get("evidence_version"),
+        "version_triple": target.get("version_triple"),
+    }
+
+    # —— 判定链路 ——
+    chain_layer = {
+        "clue_ids": clue_ids,
+        "coverage_report": payload.get("coverage_report") or {},
+        "states": payload.get("states") or {},
+    }
+
+    # —— 人工签核轨迹 ——
+    signoff_layer = list(signoffs)
+
+    return {
+        LAYER_RAW: raw_layer,
+        LAYER_CODING: coding_layer,
+        LAYER_CATALOG: catalog_layer,
+        LAYER_RULE: rule_layer,
+        LAYER_CHAIN: chain_layer,
+        LAYER_SIGNOFF: signoff_layer,
+    }
+
+
 def build_evidence_pack(session: Session, appeal_id: int) -> dict[str, Any]:
     """A3：组装六层证据包。缺任一层 → 不齐 → 阻断（HB-7）。"""
     appeal = session.get(AppealRecord, appeal_id)
@@ -160,77 +336,47 @@ def build_evidence_pack(session: Session, appeal_id: int) -> dict[str, Any]:
         return {"ok": False, "reason": reason, "hard_block": HB_SNAPSHOT_UNAVAILABLE,
                 "layers": {}, "missing_layers": list(EVIDENCE_LAYERS)}
 
-    record = session.scalars(
-        select(CaseRecord).where(CaseRecord.case_id == appeal.case_id)
-    ).first()
-    try:
-        handoff = json.loads(snapshot.handoff_json or "{}")
-    except json.JSONDecodeError:
-        handoff = {}
-    try:
-        raw = json.loads((record.raw_json if record else "") or "{}")
-    except json.JSONDecodeError:
-        raw = {}
+    payload = _load(snapshot.clues_json) or {}
+    signoffs = _load(snapshot.signoffs_json) or []
+    handoff = _load(snapshot.handoff_json) or {}
+    payload.setdefault("version_key", handoff.get("version_key") or {})
+    payload.setdefault("coverage_report", handoff.get("coverage_report") or {})
 
-    signoffs = session.scalars(
-        select(SignoffRecord).where(SignoffRecord.case_id == appeal.case_id)
-        .order_by(SignoffRecord.id)
-    ).all()
+    # HB-10：快照指向的依据版本现在还取得到吗（真实场景：换版后旧条目被删）
+    available, missing_evidence = _evidence_available(session, snapshot, payload)
+    if not available:
+        appeal.status = APPEAL_REPLAY_UNAVAILABLE
+        session.flush()
+        return {
+            "ok": False,
+            "reason": "依据不可复现：" + "；".join(missing_evidence) + "（HB-10），转人工",
+            "hard_block": HB_SNAPSHOT_UNAVAILABLE,
+            "layers": {}, "missing_layers": list(EVIDENCE_LAYERS),
+            "missing_evidence": missing_evidence,
+        }
 
-    evidence = {
-        ref.get("subject_ref"): ref
-        for ref in (handoff.get("evidence_refs") or [])
-    }
-    target = evidence.get(appeal.clue_id.split(":")[-1]) or {}
-
-    layers: dict[str, Any] = {
-        LAYER_RAW: {
-            "lines": raw.get("lines", []),
-            "prescriptions": raw.get("prescriptions", []),
-        },
-        LAYER_CODING: {
-            "line": next(
-                (row for row in raw.get("lines", [])
-                 if f"fee_line:{row.get('line_ref')}" == appeal.clue_id), None),
-        },
-        LAYER_CATALOG: {
-            "catalog_version": (handoff.get("version_key") or {}).get("catalog_version"),
-            "version_triple": (handoff.get("version_key") or {}).get("catalog_version"),
-        },
-        LAYER_RULE: {
-            "rule_id": target.get("rule_id"),
-            "quote": target.get("quote"),
-            "source_ref": target.get("source_ref"),
-            "evidence_version": target.get("evidence_version"),
-        },
-        LAYER_CHAIN: {
-            "clue_ids": handoff.get("clue_ids", []),
-            "coverage_report": handoff.get("coverage_report", {}),
-        },
-        LAYER_SIGNOFF: [
-            {"gate": row.gate, "role": row.role, "actor": row.actor,
-             "conclusion": row.conclusion, "reason": row.reason,
-             "at": row.created_at.isoformat()}
-            for row in signoffs
-        ],
-    }
+    subject_type, _, subject_ref = appeal.clue_id.partition(":")
+    layers = _build_layers(payload, signoffs, subject_type, subject_ref)
 
     missing: list[str] = []
-    if not layers[LAYER_RAW]["lines"] and not layers[LAYER_RAW]["prescriptions"]:
+    if not layers[LAYER_RAW].get("lines") and not layers[LAYER_RAW].get("prescriptions"):
         missing.append(LAYER_RAW)
-    if not layers[LAYER_CODING]["line"]:
+    coding = layers[LAYER_CODING]
+    coding_present = bool(coding.get("line") or coding.get("prescription")
+                          or coding.get("prescriptions"))
+    if not coding_present:
         missing.append(LAYER_CODING)
-    if not layers[LAYER_CATALOG]["catalog_version"]:
+    if not layers[LAYER_CATALOG].get("entries"):
         missing.append(LAYER_CATALOG)
-    if not layers[LAYER_RULE]["rule_id"] or not layers[LAYER_RULE]["quote"]:
+    if not layers[LAYER_RULE].get("rule_id") or not layers[LAYER_RULE].get("quote"):
         missing.append(LAYER_RULE)
-    if not layers[LAYER_CHAIN]["clue_ids"]:
+    if not layers[LAYER_CHAIN].get("clue_ids"):
         missing.append(LAYER_CHAIN)
     if not layers[LAYER_SIGNOFF]:
         missing.append(LAYER_SIGNOFF)
 
     pack = EvidencePack(
-        appeal_id=appeal.id, case_id=appeal.case_id,
+        appeal_id=appeal.id, case_id=appeal.case_id, snapshot_id=snapshot.id,
         layers_json=_dump(layers), missing_layers=",".join(missing) or None,
         complete=not missing, created_at=_now(),
     )
@@ -244,11 +390,12 @@ def build_evidence_pack(session: Session, appeal_id: int) -> dict[str, Any]:
             case.status = CASE_APPEAL_PACKET
             case.updated_at = _now()
     session.flush()
-    session.add(  # 审计事件（PRD 8.11）
+    session.add(
         AuditEvent(
             case_id=appeal.case_id, event_type=EVENT_APPEAL_PACKET,
             payload_json=_dump({"appeal_id": appeal.id, "complete": not missing,
-                                 "missing_layers": missing}),
+                                 "missing_layers": missing,
+                                 "snapshot_id": snapshot.id}),
             created_at=_now(),
         )
     )
@@ -256,6 +403,7 @@ def build_evidence_pack(session: Session, appeal_id: int) -> dict[str, Any]:
     return {
         "ok": not missing,
         "pack_id": pack.id,
+        "snapshot_id": snapshot.id,
         "layers": layers,
         "missing_layers": missing,
         "hard_block": HB_PACKET_INCOMPLETE if missing else None,
@@ -283,6 +431,14 @@ def decide_appeal(
                 "hard_block": HB_PACKET_INCOMPLETE}
     if not reason:
         return {"ok": False, "reason": "复议结论必须附理由与依据（PRD 8.5）"}
+
+    # 复议角色必须与线索主体对口（R7-S4，与 HB-9 同构）
+    subject_type = appeal.clue_id.partition(":")[0]
+    expected_role = SUBJECT_ROLE.get(subject_type)
+    if expected_role and decided_role != expected_role:
+        return {"ok": False,
+                "reason": f"该线索须由「{expected_role}」复议，本次角色为「{decided_role}」",
+                "hard_block": "HB-9"}
 
     pack = session.scalars(
         select(EvidencePack).where(EvidencePack.appeal_id == appeal_id)
@@ -313,7 +469,7 @@ def decide_appeal(
             payload_json=_dump({
                 "appeal_id": appeal.id, "decision": decision,
                 "decided_by": decided_by, "decided_role": decided_role,
-                "reason": reason,
+                "reason": reason, "snapshot_id": pack.snapshot_id,
                 "rule_fix_published": False,   # A6：修正规则不自动发布
             }),
             created_at=_now(),
@@ -342,5 +498,6 @@ def appeal_status(session: Session, appeal_id: int) -> dict[str, Any]:
         "decision_reason": appeal.decision_reason,
         "packet_complete": bool(pack.complete) if pack else False,
         "missing_layers": (pack.missing_layers or "") if pack else "",
-        "required_role": SUBJECT_ROLE.get(appeal.clue_id.split(":")[0], ""),
+        "snapshot_id": pack.snapshot_id if pack else None,
+        "required_role": SUBJECT_ROLE.get(appeal.clue_id.partition(":")[0], ""),
     }

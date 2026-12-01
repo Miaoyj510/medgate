@@ -1,0 +1,11 @@
+规则号,台账号,来源,启用日期,停用日期,备注
+COST-CATALOG-001,COST-CATALOG-001,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_CATALOG；台账号待 1.13 上线后由规则维护岗替换
+COST-CODE-004,COST-CODE-004,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_CODE；台账号待 1.13 上线后由规则维护岗替换
+COST-INFO-005,COST-INFO-005,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_INFO；台账号待 1.13 上线后由规则维护岗替换
+COST-LIMIT-003,COST-LIMIT-003,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_LIMIT；台账号待 1.13 上线后由规则维护岗替换
+COST-SCOPE-002,COST-SCOPE-002,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_SCOPE；台账号待 1.13 上线后由规则维护岗替换
+DRUG-BOXED-006,DRUG-BOXED-006,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_BOXED_WARNING；台账号待 1.13 上线后由规则维护岗替换
+DRUG-CONTRA-001,DRUG-CONTRA-001,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_CONTRAINDICATION；台账号待 1.13 上线后由规则维护岗替换
+DRUG-DDI-002,DRUG-DDI-002,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_INTERACTION；台账号待 1.13 上线后由规则维护岗替换
+DRUG-DOSE-003,DRUG-DOSE-003,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_DOSE；台账号待 1.13 上线后由规则维护岗替换
+DRUG-IND-004,DRUG-IND-004,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_INDICATION；台账号待 1.13 上线后由规则维护岗替换

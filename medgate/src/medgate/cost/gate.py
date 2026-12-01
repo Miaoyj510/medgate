@@ -222,6 +222,7 @@ def run_cost_gate(
             "spec": spec,
             "dose": line.get("dose"),
             "dose_unit": line.get("dose_unit"),
+            "dose_basis": line.get("dose_basis"),
             "catalog_match": cat.match_type,
             "mapped_code": coding_row.mapped_code if coding_row else None,
             "scope_state": scope_state,

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from typing import Any
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -60,7 +61,7 @@ NEW_COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
 }
 
 
-def report(apply: bool) -> int:
+def report(apply: bool, *, result: dict[str, Any] | None = None) -> int:
     engine = db.get_engine()
     inspector = inspect(engine)
     tables = set(inspector.get_table_names())
@@ -82,6 +83,7 @@ def report(apply: bool) -> int:
         print("缺表：无")
 
     # 2) 缺列 → 加列
+    structural_gaps: list[str] = []
     for table, columns in NEW_COLUMNS.items():
         if table not in tables:
             continue
@@ -90,13 +92,28 @@ def report(apply: bool) -> int:
             if name in existing:
                 continue
             print(f"缺列：{table}.{name} {type_}")
+            if not nullable:
+                # SQLite 不允许给已有行加无默认值的 NOT NULL 列，
+                # 因此实际是**以可空列加入**，与模型声明的 NOT NULL 不一致（R7-S10①）
+                print("  ⚠ 该列以可空加入，模型声明 NOT NULL，"
+                      "历史行必须回填或人工处理")
+                structural_gaps.append(
+                    f"{table}.{name}：模型 NOT NULL / 实际可空，历史行为 NULL")
             if apply:
                 with engine.begin() as conn:
                     conn.execute(text(
                         f"ALTER TABLE {table} ADD COLUMN {name} {type_}"
+                        + ("" if nullable else "")
                     ))
                 print("  → 已加列（历史行留空，需回填或人工确认）")
 
+    if structural_gaps:
+        print("结构不一致（需回填或人工处理）：")
+        for item in structural_gaps:
+            print("  -", item)
+
+    if result is not None:
+        result["structural_gaps"] = structural_gaps
     if not apply:
         print("\n以上为报告（未改动任何数据）。加 --apply 执行。")
         return 0
@@ -108,6 +125,8 @@ def report(apply: bool) -> int:
         print("\n无法自动回填、需人工确认的行：")
         for item in pending:
             print("  -", item)
+    if result is not None:
+        result["pending"] = pending
     print("\n迁移完成。")
     return 0
 
@@ -128,19 +147,28 @@ def _backfill(session: Session) -> list[str]:
         if "dosage_form" in columns:
             for label in session.scalars(
                 select(DrugLabel).where(DrugLabel.dosage_form.is_(None))
+                .order_by(DrugLabel.id)
             ).all():
-                entry = session.scalars(
-                    select(CatalogEntry).where(
-                        CatalogEntry.generic_name == label.generic_name,
-                        CatalogEntry.spec == label.spec,
-                    )
-                ).first()
-                if entry is not None:
-                    label.dosage_form = entry.dosage_form
-                else:
+                forms = {
+                    row.dosage_form for row in session.scalars(
+                        select(CatalogEntry).where(
+                            CatalogEntry.generic_name == label.generic_name,
+                            CatalogEntry.spec == label.spec,
+                        ).order_by(CatalogEntry.catalog_version, CatalogEntry.id)
+                    ).all()
+                }
+                if len(forms) == 1:
+                    label.dosage_form = next(iter(forms))
+                elif not forms:
                     pending.append(
                         f"drug_label {label.generic_name}/{label.spec}：目录中找不到同规格条目，"
                         "剂型需人工补录"
+                    )
+                else:
+                    # 同名同规格对应多个剂型 → 不能取第一条（R7-S10②）
+                    pending.append(
+                        f"drug_label {label.generic_name}/{label.spec}：目录里剂型不唯一"
+                        f"（{'/'.join(sorted(forms))}），需人工指定"
                     )
 
     # price_standard.catalog_version ← 所属目录条目
