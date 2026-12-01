@@ -7,6 +7,7 @@ from .importer import (
     import_catalog,
     import_codes,
     import_price_standards,
+    import_scope_elements,
     read_rows,
 )
 from .query import (
@@ -49,6 +50,7 @@ __all__ = [
     "import_catalog",
     "import_codes",
     "import_price_standards",
+    "import_scope_elements",
     "parse_region",
     "query_catalog",
     "resolve_alias",

@@ -144,12 +144,17 @@ class PriceStandard(Base):
 
     __tablename__ = "price_standard"
     __table_args__ = (
-        UniqueConstraint("catalog_entry_id", "price_version", "region_code", name="uq_price_entry"),
+        # 唯一键含生效起：允许同一季度内分时段调价（多行），区间重叠由导入器报错
+        UniqueConstraint("catalog_entry_id", "price_version", "region_code", "effective_from",
+                         name="uq_price_entry"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     catalog_entry_id: Mapped[int] = mapped_column(ForeignKey("drug_catalog.id", ondelete="CASCADE"))
     price_version: Mapped[str] = mapped_column(String(32))
+    # 目录版本：价格标准必须挂在某个目录版本上，否则"2026 版目录配 2025Q4 价格"
+    # 这种最常见的错配无法被识别（R4-B5 / R4-Q5）
+    catalog_version: Mapped[str | None] = mapped_column(String(32))
     region_code: Mapped[str] = mapped_column(String(32))     # 省份或统筹区
     limit_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
     # 计价单位（支 / 片 / 粒 / 盒…）：单位或规格不可比时**不得判超限**，

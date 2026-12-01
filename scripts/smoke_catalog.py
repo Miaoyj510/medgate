@@ -30,11 +30,13 @@ for _stream in (sys.stdout, sys.stderr):
 from medgate import config, db  # noqa: E402
 from medgate.coding import import_code_links, review_fee_lines  # noqa: E402
 from medgate.cost import run_cost_gate  # noqa: E402
+from medgate.drugs import import_drug_labels, review_prescriptions  # noqa: E402
 from medgate.catalog import (
     import_aliases,
     import_catalog,
     import_codes,
     import_price_standards,
+    import_scope_elements,
     resolve_version_key,
 )  # noqa: E402
 from medgate.models import CatalogEntry, CodeMapping  # noqa: E402
@@ -46,6 +48,9 @@ MAPPINGS = ROOT / "medgate" / "seed" / "mappings_sample.csv"
 FEE_LINES = ROOT / "medgate" / "seed" / "fee_lines_sample.json"
 PRICES = ROOT / "medgate" / "seed" / "price_sample.csv"
 FEE_CASE = ROOT / "medgate" / "seed" / "fee_case_sample.json"
+SCOPE_ELEMENTS = ROOT / "medgate" / "seed" / "scope_elements_sample.csv"
+DRUG_LABELS = ROOT / "medgate" / "seed" / "drug_labels_sample.csv"
+RX_CASE = ROOT / "medgate" / "seed" / "prescription_case_sample.json"
 EXPECTED = {
     "total_rows": 24,
     "inserted": 21,
@@ -62,6 +67,11 @@ EXPECTED = {
     "gate_covered": 3,
     "gate_total": 3,
     "gate_clues": 1,
+    "scope_elements_inserted": 10,
+    "drug_labels_inserted": 5,
+    "rx_total": 3,
+    "rx_covered": 3,
+    "rx_clued": 3,
 }
 
 
@@ -81,6 +91,8 @@ def main() -> int:
             alias_report = import_aliases(ALIASES, session)
             mapping_report = import_code_links(MAPPINGS, session)
             price_report = import_price_standards(PRICES, session)
+            scope_report = import_scope_elements(SCOPE_ELEMENTS, session)
+            label_report = import_drug_labels(DRUG_LABELS, session)
 
         with db.session_scope() as session:
             if session.query(CatalogEntry).count() != EXPECTED["inserted"]:
@@ -107,6 +119,12 @@ def main() -> int:
             case = json.loads(FEE_CASE.read_text(encoding="utf-8"))
             gate_result = run_cost_gate(session, case["lines"], key_new,
                                         diagnoses=case.get("diagnoses"))
+            rx_case = json.loads(RX_CASE.read_text(encoding="utf-8"))
+            rx_result = review_prescriptions(
+                session, rx_case["prescriptions"], key_new,
+                allergies=rx_case.get("allergies", []),
+                diagnoses=rx_case.get("diagnoses", []),
+            )
 
         actual = {
             "total_rows": report.total_rows,
@@ -124,6 +142,11 @@ def main() -> int:
             "gate_covered": gate_result.coverage["covered_lines"],
             "gate_total": gate_result.coverage["total_lines"],
             "gate_clues": len(gate_result.clues),
+            "scope_elements_inserted": scope_report.inserted,
+            "drug_labels_inserted": label_report.inserted,
+            "rx_total": rx_result.coverage["total_prescriptions"],
+            "rx_covered": rx_result.coverage["covered_prescriptions"],
+            "rx_clued": rx_result.coverage["clued_prescriptions"],
         }
         for key_name, expected in EXPECTED.items():
             if actual[key_name] != expected:
@@ -146,6 +169,7 @@ def main() -> int:
         "编码 11 条；别名 6 条；映射 12 条；"
         "费用编码核查 覆盖 2 / 未判定 2 / 待办 2；价格标准 12 条；"
         "闸门一组合 覆盖 3/3、线索 1（支付范围不符）；"
+        "要素词典 10 条、说明书 5 条、用药侧 3 张处方（已核 3、带线索 3）；"
         "版本键 2026-03-14→NRDL-2025、2025-12-31→NRDL-2024、2023-06-01 阻断。"
     )
     return 0

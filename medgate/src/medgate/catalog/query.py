@@ -20,8 +20,13 @@ from typing import Any
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from ..models import CatalogAlias, CatalogEntry, PriceStandard
-from .version import VersionBlockedError, VersionKey
+from ..models import CatalogAlias, CatalogEntry
+from .version import (
+    VersionBlockedError,
+    VersionKey,
+    canonical_region_codes,
+    pick_price_standard,
+)
 
 # 用途（决定返回哪些字段，防止跨语义取用）
 PURPOSE_EXISTENCE = "EXISTENCE"                  # 只看"在不在目录里"
@@ -274,22 +279,18 @@ def _with_limit_price(
 ) -> CatalogQueryResult:
     """限价取自 price_standard（Q1 裁决：目录条目上的 limit_price 只是导入暂存位）。
 
-    四种状态：
-      known           —— 命中唯一一条适用价格标准
-      not_public      —— 目录限价不公开 → 「限价不可判定」，不估算
-      no_price_version—— 没有适用的价格版本 / 命中多义 → 降级未判定
-    价格行自身的生效区间与属地优先级都必须参与筛选（R2-B2 / R3-B2）。
+    价格行的挑选取**统一实现** `catalog.version.pick_price_standard`：
+    价格版本 + 行生效区间 + 属地优先级（统筹区 > 省 > CN）+ 目录版本一致性。
+    同一规则此前有三份实现且顺序分叉，会让两条路径给出不同限价（R4-B1）。
     """
     price_version = version_key.price_version
-    stmt = select(PriceStandard).where(PriceStandard.catalog_entry_id == entry.id)
-    if price_version:
-        stmt = stmt.where(PriceStandard.price_version == price_version)
-    stmt = stmt.where(
-        PriceStandard.effective_from <= version_key.service_date,
-        or_(PriceStandard.effective_to.is_(None),
-            PriceStandard.effective_to >= version_key.service_date),
+    std, ambiguous = pick_price_standard(
+        session, entry,
+        price_version=price_version,
+        region_codes=canonical_region_codes(version_key),
+        day=version_key.service_date,
+        catalog_version=version_key.catalog_version,
     )
-    rows = list(session.scalars(stmt).all())
 
     if not entry.price_public:
         state = "not_public"
@@ -299,42 +300,22 @@ def _with_limit_price(
         state = "no_price_version"
         reason = "未确定适用的价格版本，限价不可判定（降级，不阻断）"
         price = None
-    elif not rows:
+    elif ambiguous:
         state = "no_price_version"
-        reason = "该价格版本下没有生效的价格标准，限价不可判定（降级，不阻断）"
+        reason = "同一属地同日命中多条价格标准，限价不可判定（不得取任意一条）"
+        price = None
+    elif std is None:
+        state = "no_price_version"
+        reason = "该价格版本下没有生效且与目录版本相配的价格标准，限价不可判定（降级）"
+        price = None
+    elif std.limit_price is None:
+        state = "no_price_version"
+        reason = "价格标准缺少数值，限价不可判定（降级）"
         price = None
     else:
-        # 属地优先级：统筹区 > 省份 > CN；同优先级多条 → 多义，不得取任意一条
-        def prio(region_code: str) -> int:
-            if region_code == version_key.region and version_key.region:
-                return 2
-            if region_code == version_key.province and version_key.province:
-                return 1
-            if region_code == "CN":
-                return 0
-            return -1
-
-        scored = sorted(
-            ((prio(r.region_code), r.effective_from or date.min, r) for r in rows),
-            key=lambda x: (x[0], x[1]),
-            reverse=True,
-        )
-        top_prio = scored[0][0]
-        top = [x for x in scored if x[0] == top_prio]
-        if len(top) > 1:
-            state = "no_price_version"
-            reason = "同一属地同日命中多条价格标准，限价不可判定（不得取任意一条）"
-            price = None
-        else:
-            chosen = top[0][2]
-            if chosen.limit_price is None:
-                state = "no_price_version"
-                reason = "价格标准缺少数值，限价不可判定（降级）"
-                price = None
-            else:
-                state = "known"
-                reason = None
-                price = str(chosen.limit_price)
+        state = "known"
+        reason = None
+        price = str(std.limit_price)
 
     return CatalogQueryResult(
         purpose=result.purpose,

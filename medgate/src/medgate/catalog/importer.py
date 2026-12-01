@@ -662,37 +662,117 @@ def import_codes(path: str | Path, session: Session) -> ImportReport:
     return report
 
 
+def import_scope_elements(path: str | Path, session: Session) -> ImportReport:
+    """导入限定支付范围要素词典（第 4 轮评审 R4-Q3：词典要有人工维护入口）。
+
+    要素是**有身份的编码对象**：编码、名称、父要素、别名、生效区间。
+    父要素与别名决定条款解析时取哪些要素（最长匹配 + 占用）。
+    """
+    from ..models import ScopeElement
+
+    report = ImportReport(source=str(path))
+    seen: set[str] = set()
+    for idx, raw_row in read_rows(path):
+        report.total_rows += 1
+        row: dict[str, Any] = {}
+        for key, value in raw_row.items():
+            name = str(key).strip()
+            if value is None:
+                row[name] = ""
+            elif isinstance(value, datetime):
+                row[name] = value.date().isoformat()
+            elif isinstance(value, date):
+                row[name] = value.isoformat()
+            else:
+                row[name] = str(value).strip()
+        code = row.get("要素编码") or ""
+        name = row.get("要素名称") or ""
+        parent = row.get("父要素") or ""
+        aliases = row.get("别名") or ""
+        eff_from = _parse_date(row.get("生效日期"))
+        eff_to = _parse_date(row.get("失效日期"))
+        source_ref = row.get("来源") or ""
+
+        problems: list[RowIssue] = []
+        if not code:
+            problems.append(RowIssue(idx, "error", "要素编码", "缺少要素编码", raw_row))
+        if not name:
+            problems.append(RowIssue(idx, "error", "要素名称", "缺少要素名称", raw_row))
+        if eff_from is None:
+            problems.append(RowIssue(idx, "error", "生效日期", "生效日期无法解析", raw_row))
+        if eff_to is None:
+            problems.append(RowIssue(idx, "error", "失效日期", "失效日期无法解析", raw_row))
+        report.issues.extend(problems)
+        if any(p.level == "error" for p in problems):
+            report.invalid += 1
+            continue
+        if code in seen:
+            report.issues.append(RowIssue(idx, "error", "duplicate",
+                                          f"要素编码 {code} 在本文件内重复，保留首条", raw_row))
+            report.invalid += 1
+            continue
+        seen.add(code)
+
+        exists = session.scalars(
+            select(ScopeElement).where(ScopeElement.code == code)
+        ).first()
+        if exists is None:
+            session.add(ScopeElement(
+                code=code, name=name, parent_code=parent or None,
+                aliases=aliases or None, effective_from=eff_from, effective_to=eff_to,
+                source_ref=source_ref or None,
+            ))
+            report.inserted += 1
+        else:
+            exists.name = name
+            exists.parent_code = parent or None
+            exists.aliases = aliases or None
+            exists.effective_from = eff_from
+            exists.effective_to = eff_to
+            if source_ref:
+                exists.source_ref = source_ref
+            report.updated += 1
+    session.flush()
+    return report
+
+
 def import_price_standards(path: str | Path, session: Session) -> ImportReport:
     """导入价格标准（限价的权威来源，PRD 9.2.1 price_standard）。
 
-    一行 = 一个 (目录条目, 价格版本, 地区) 的支付标准。
-    目录条目按 (目录版本, 通用名, 剂型, 规格) 定位；找不到条目 → error（不静默丢弃）。
-    金额统一 4 位小数 Decimal；计价单位必填——单位缺失时判定方无法比较，
-    只能输出「限价不可判定」，因此在导入层就要求填。
+    第 4 轮评审修订：
+      · **必须带目录版本列**（R4-B5）：价格文件没有目录版本时，多版本重叠会静默取
+        "版本字符串最大"的一条；现在缺列 → 命中 0 报 error；命中多版本 → 报 error。
+      · **键冲突纪律与目录导入对齐**（R4-B6）：文件内同键重复 → error（保留首条）；
+        跨文件更新已有行 → warning（写明旧值→新值）；同一 (条目, 地区) 的多个价格
+        版本区间重叠 → 报出来。
     """
     report = ImportReport(source=str(path))
+    seen: dict[tuple, int] = {}
     for idx, raw_row in read_rows(path):
         report.total_rows += 1
-        flat: dict[str, str] = {}
+        row: dict[str, Any] = {}
         for key, value in raw_row.items():
-            flat[str(key).strip()] = "" if value is None else str(value).strip()
+            name = str(key).strip()
+            if value is None:
+                row[name] = ""
+            elif isinstance(value, datetime):
+                row[name] = value.date().isoformat()
+            elif isinstance(value, date):
+                row[name] = value.isoformat()
+            else:
+                row[name] = str(value).strip()
 
-        def pick(*names: str) -> str:
-            for n in names:
-                if flat.get(n):
-                    return flat[n]
-            return ""
-
-        generic_name = pick("通用名")
-        dosage_form = pick("剂型")
-        spec = pick("规格")
-        price_version = pick("价格版本")
-        region_code = pick("地区")
-        limit_price_raw = pick("支付标准")
-        unit = pick("计价单位")
-        eff_from = _parse_date(pick("生效日期"))
-        eff_to = _parse_date(pick("失效日期"))
-        source_ref = pick("来源")
+        generic_name = row.get("通用名") or ""
+        dosage_form = row.get("剂型") or ""
+        spec = row.get("规格") or ""
+        catalog_version = row.get("目录版本") or ""
+        price_version = row.get("价格版本") or ""
+        region_code = row.get("地区") or ""
+        unit = row.get("计价单位") or ""
+        limit_raw = row.get("支付标准") or ""
+        eff_from = _parse_date(row.get("生效日期"))
+        eff_to = _parse_date(row.get("失效日期"))
+        source_ref = row.get("来源") or ""
 
         problems: list[RowIssue] = []
         if not generic_name:
@@ -702,63 +782,104 @@ def import_price_standards(path: str | Path, session: Session) -> ImportReport:
         if not region_code:
             problems.append(RowIssue(idx, "error", "地区", "缺少地区", raw_row))
         if not unit:
-            problems.append(RowIssue(idx, "error", "计价单位", "缺少计价单位（单位缺失将无法比较限价）", raw_row))
-        limit_price = _parse_money(limit_price_raw) if limit_price_raw else None
-        if limit_price_raw and limit_price is None:
+            problems.append(RowIssue(idx, "error", "计价单位",
+                                    "缺少计价单位（单位缺失将无法比较限价）", raw_row))
+        limit_price = _parse_money(limit_raw) if limit_raw else None
+        if limit_raw and limit_price is None:
             problems.append(RowIssue(idx, "error", "支付标准",
-                                    f"支付标准无法解析为有限数值：{limit_price_raw!r}", raw_row))
+                                    f"支付标准无法解析为有限数值：{limit_raw!r}", raw_row))
         if eff_from is None:
-            problems.append(RowIssue(idx, "error", "生效日期",
-                                    f"生效日期无法解析：{pick('生效日期')!r}", raw_row))
+            problems.append(RowIssue(idx, "error", "生效日期", "生效日期无法解析", raw_row))
         if eff_to is None:
-            problems.append(RowIssue(idx, "error", "失效日期",
-                                    f"失效日期无法解析：{pick('失效日期')!r}", raw_row))
+            problems.append(RowIssue(idx, "error", "失效日期", "失效日期无法解析", raw_row))
         report.issues.extend(problems)
         if any(p.level == "error" for p in problems):
             report.invalid += 1
             continue
 
-        entry = session.scalars(
+        # 目录版本：缺列 → 命中 0 报 error；命中多版本 → 报 error（R4-B5）
+        if not catalog_version:
+            report.issues.append(RowIssue(
+                idx, "error", "目录版本",
+                "价格文件缺少「目录版本」列：多目录版本重叠时无法定位条目", raw_row))
+            report.invalid += 1
+            continue
+        matched = list(session.scalars(
             select(CatalogEntry).where(
+                CatalogEntry.catalog_version == catalog_version,
                 CatalogEntry.generic_name == generic_name,
                 CatalogEntry.dosage_form == dosage_form,
                 CatalogEntry.spec == spec,
-                CatalogEntry.effective_from <= eff_from,
-                CatalogEntry.effective_to >= eff_from,
-            ).order_by(CatalogEntry.catalog_version.desc())
-        ).first()
-        if entry is None:
-            report.issues.append(RowIssue(idx, "error", "catalog_entry",
-                                          f"找不到对应的目录条目：{generic_name}/{dosage_form}/{spec}", raw_row))
+            )
+        ).all())
+        if not matched:
+            report.issues.append(RowIssue(
+                idx, "error", "catalog_entry",
+                f"找不到目录条目：{catalog_version}/{generic_name}/{dosage_form}/{spec}", raw_row))
             report.invalid += 1
             continue
+        if len(matched) > 1:
+            versions = sorted({e.catalog_version for e in matched})
+            report.issues.append(RowIssue(
+                idx, "error", "catalog_entry",
+                f"该价格行同时被目录版本 {'/'.join(versions)} 覆盖，请标注目录版本", raw_row))
+            report.invalid += 1
+            continue
+        entry = matched[0]
+
+        key = (entry.id, price_version, region_code, eff_from)
+        if key in seen:
+            report.issues.append(RowIssue(
+                idx, "error", "duplicate",
+                f"与第 {seen[key]} 行重复（同条目/价格版本/地区/生效日），保留首条", raw_row))
+            report.invalid += 1
+            continue
+        seen[key] = idx
 
         exists = session.scalars(
             select(PriceStandard).where(
                 PriceStandard.catalog_entry_id == entry.id,
                 PriceStandard.price_version == price_version,
                 PriceStandard.region_code == region_code,
+                PriceStandard.effective_from == eff_from,
             )
         ).first()
         if exists is None:
             session.add(PriceStandard(
-                catalog_entry_id=entry.id,
-                price_version=price_version,
-                region_code=region_code,
-                limit_price=limit_price,
-                unit=unit,
-                effective_from=eff_from,
-                effective_to=eff_to,
+                catalog_entry_id=entry.id, price_version=price_version,
+                catalog_version=catalog_version, region_code=region_code,
+                limit_price=limit_price, unit=unit,
+                effective_from=eff_from, effective_to=eff_to,
                 source_ref=source_ref or None,
             ))
             report.inserted += 1
+            # 同一 (条目, 地区) 的其他价格版本区间重叠 → 报出来（R4-B6）
+            for other in session.scalars(
+                select(PriceStandard).where(
+                    PriceStandard.catalog_entry_id == entry.id,
+                    PriceStandard.region_code == region_code,
+                    PriceStandard.price_version != price_version,
+                )
+            ).all():
+                if other.effective_from and eff_from and other.effective_to and eff_to:
+                    if other.effective_from <= eff_to and eff_from <= other.effective_to:
+                        report.issues.append(RowIssue(
+                            idx, "warning", "overlap",
+                            f"与价格版本 {other.price_version} 的生效区间重叠"
+                            f"（{other.effective_from}~{other.effective_to}）", raw_row))
         else:
+            old_price = exists.limit_price
             exists.limit_price = limit_price
             exists.unit = unit
-            exists.effective_from = eff_from
+            exists.catalog_version = catalog_version
             exists.effective_to = eff_to
             if source_ref:
                 exists.source_ref = source_ref
             report.updated += 1
+            if old_price is not None and limit_price is not None and old_price != limit_price:
+                report.issues.append(RowIssue(
+                    idx, "warning", "price_changed",
+                    f"支付标准由 {old_price} 改为 {limit_price}（{price_version}/{region_code}），"
+                    "生效区间随之改写，请确认旧行的废止方式", raw_row))
     session.flush()
     return report

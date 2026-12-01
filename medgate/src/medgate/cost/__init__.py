@@ -1,7 +1,22 @@
 """费用侧（闸门一）的判定能力：支付范围（1.6）、限价（1.7）与组合入口。"""
 
+from .codes import (
+    CATALOG_CANDIDATE,
+    CATALOG_NOT_FOUND,
+    CODE_AMBIGUOUS,
+    CODE_INVALID,
+    INFO_MISSING,
+    LIMIT_OVER,
+    RULE_CATALOG,
+    RULE_CODE,
+    RULE_INFO,
+    RULE_LIMIT,
+    RULE_SCOPE,
+    SCOPE_VIOLATION,
+)
 from .gate import CostGateResult, run_cost_gate
 from .price import (
+    PRICE_AMBIGUOUS,
     PRICE_COMPLIANT,
     PRICE_MISSING_PRICE,
     PRICE_NOT_PUBLIC,
@@ -23,7 +38,19 @@ from .scope import (
 )
 
 __all__ = [
+    "CATALOG_CANDIDATE",
+    "CATALOG_NOT_FOUND",
+    "CODE_AMBIGUOUS",
+    "CODE_INVALID",
+    "INFO_MISSING",
+    "LIMIT_OVER",
+    "PRICE_AMBIGUOUS",
     "PRICE_COMPLIANT",
+    "RULE_CATALOG",
+    "RULE_CODE",
+    "RULE_INFO",
+    "RULE_LIMIT",
+    "RULE_SCOPE",
     "PRICE_MISSING_PRICE",
     "PRICE_NOT_PUBLIC",
     "PRICE_NO_PRICE_VERSION",
@@ -35,6 +62,7 @@ __all__ = [
     "SCOPE_NOT_MATCHED",
     "SCOPE_NOT_RESTRICTED",
     "SCOPE_UNKNOWN",
+    "SCOPE_VIOLATION",
     "CostGateResult",
     "PriceEvaluation",
     "ScopeEvaluation",

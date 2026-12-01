@@ -1,0 +1,33 @@
+{
+  "region": "江西-南昌",
+  "service_date": "2026-03-14",
+  "allergies": [
+    "碘造影剂"
+  ],
+  "diagnoses": [
+    {
+      "local_code": "DX0001",
+      "name": "2型糖尿病"
+    }
+  ],
+  "prescriptions": [
+    {
+      "name": "二甲双胍缓释片",
+      "spec": "0.5g",
+      "dose": 500,
+      "dose_unit": "mg"
+    },
+    {
+      "name": "二甲双胍缓释片",
+      "spec": "0.5g",
+      "dose": 2500,
+      "dose_unit": "mg"
+    },
+    {
+      "name": "阿莫西林胶囊",
+      "spec": "0.25g",
+      "dose": 1500,
+      "dose_unit": "mg"
+    }
+  ]
+}

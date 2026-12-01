@@ -7,6 +7,8 @@
 """
 
 from .base import Base
+from .drug_label import DrugLabel
+from .scope import ScopeElement
 from .code_mapping import (
     MAPPING_CONSUMABLE,
     MAPPING_DIAGNOSIS,
@@ -34,6 +36,8 @@ __all__ = [
     "MAPPING_DRUG",
     "MAPPING_SERVICE_ITEM",
     "CodeMappingLink",
+    "DrugLabel",
+    "ScopeElement",
     "DiagnosisMapping",
     "ServiceItemMapping",
     "CODE_SYSTEMS",

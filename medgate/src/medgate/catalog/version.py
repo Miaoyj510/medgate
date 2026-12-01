@@ -282,6 +282,63 @@ def _resolve_price_version(
     return scored[0][2], regions, False
 
 
+def canonical_region_codes(key: VersionKey) -> tuple[str, ...]:
+    """属地优先级顺序：**统筹区 > 省 > CN**。
+
+    此前同一规则有三处实现（version.py / query.py / price.py），且顺序互相不一致，
+    导致"同一目录条目在两条路径上给出不同限价"（R4-B1）。现在只留这一份。
+    """
+    out: list[str] = []
+    for code in (key.region, key.province, "CN"):
+        if code and code not in out:
+            out.append(code)
+    return tuple(out)
+
+
+def pick_price_standard(
+    session: Session,
+    entry,
+    *,
+    price_version: str | None,
+    region_codes: tuple[str, ...],
+    day: date,
+    catalog_version: str | None = None,
+) -> tuple[object | None, bool]:
+    """挑出唯一适用的价格标准行。
+
+    规则：价格版本一致 + 行自身生效区间覆盖就诊日期 + 属地优先级（region_codes 顺序）。
+    返回 (价格标准行 | None, 是否多义)。**不得随意取第一条**。
+    """
+    stmt = select(PriceStandard).where(
+        PriceStandard.catalog_entry_id == entry.id,
+        PriceStandard.effective_from <= day,
+        or_(PriceStandard.effective_to.is_(None), PriceStandard.effective_to >= day),
+    )
+    if price_version:
+        stmt = stmt.where(PriceStandard.price_version == price_version)
+    if catalog_version:
+        # 目录版本与价格版本必须相配：2026 版目录配 2025Q4 价格是最常见的错配（R4-Q5）
+        stmt = stmt.where(PriceStandard.catalog_version == catalog_version)
+    if region_codes:
+        stmt = stmt.where(PriceStandard.region_code.in_(region_codes))
+    rows = list(session.scalars(stmt).all())
+    if not rows:
+        return None, False
+
+    def prio(region_code: str) -> int:
+        # region_codes 的顺序即优先级（第一个最高），数值越大越优先
+        if region_code in region_codes:
+            return len(region_codes) - region_codes.index(region_code)
+        return -1
+
+    scored = sorted(((prio(r.region_code), r) for r in rows), key=lambda x: x[0], reverse=True)
+    top_priority = scored[0][0]
+    top = [std for p, std in scored if p == top_priority]
+    if len(top) > 1:
+        return None, True
+    return top[0], False
+
+
 def assert_resolved(key: VersionKey) -> VersionKey:
     """版本不可唯一解析时抛 HB-1 异常（受理入口与各判定模块都要调用）。"""
     if not key.resolved:

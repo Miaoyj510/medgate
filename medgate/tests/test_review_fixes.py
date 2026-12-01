@@ -19,6 +19,7 @@ from medgate.catalog.importer import (
     import_catalog,
     import_codes,
     import_price_standards,
+    import_scope_elements,
 )
 from medgate.catalog.query import MATCH_CANDIDATE, PURPOSE_LIMIT_PRICE, query_catalog
 from medgate.catalog.version import (
@@ -66,6 +67,7 @@ def session(monkeypatch):
             import_aliases(SEED_DIR / "catalog_aliases.csv", s)
             import_code_links(SEED_DIR / "mappings_sample.csv", s)
             import_price_standards(SEED_DIR / "price_sample.csv", s)
+            import_scope_elements(SEED_DIR / "scope_elements_sample.csv", s)
             yield s
     finally:
         db.dispose_engine()
@@ -213,7 +215,7 @@ def test_r3b2_price_rows_follow_territory_priority(session):
     ).one()
     session.add(PriceStandard(
         catalog_entry_id=entry.id, price_version="2026Q1", region_code="南昌",
-        limit_price=Decimal("0.4000"), unit="片",
+        catalog_version="NRDL-2025", limit_price=Decimal("0.4000"), unit="片",
         effective_from=date(2026, 1, 1), effective_to=date(2026, 12, 31),
     ))
     session.flush()

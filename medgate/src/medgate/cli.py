@@ -130,8 +130,13 @@ def _cmd_review_fee(args: argparse.Namespace) -> int:
     from .catalog import resolve_version_key
 
     case = json.loads(Path(args.file).read_text(encoding="utf-8"))
-    region = args.region or case.get("region", "江西-南昌")
-    service_date = args.date or case.get("service_date", "2026-03-14")
+    region = args.region or case.get("region")
+    service_date = args.date or case.get("service_date")
+    if not region or not service_date:
+        # 示例值只放在 seed 文件里，CLI 不替业务件补参保地与服务日期（R4-B8）
+        print("错误：业务件必须自带参保地（region）与服务日期（service_date），CLI 不做默认值",
+              file=sys.stderr)
+        return 1
     with session_scope() as session:
         key = resolve_version_key(session, region, service_date)
         if not key.resolved:
@@ -141,6 +146,52 @@ def _cmd_review_fee(args: argparse.Namespace) -> int:
                                diagnoses=case.get("diagnoses"))
     print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     return 0 if result.coverage.get("undetermined_lines", 0) == 0 else 1
+
+
+def _cmd_import_scope_elements(args: argparse.Namespace) -> int:
+    from .catalog import import_scope_elements
+
+    with session_scope() as session:
+        report = import_scope_elements(args.file, session)
+    print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) if args.json
+          else report.to_text())
+    return 0 if report.ok else 1
+
+
+def _cmd_import_labels(args: argparse.Namespace) -> int:
+    from .drugs import import_drug_labels
+
+    with session_scope() as session:
+        report = import_drug_labels(args.file, session)
+    print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) if args.json
+          else report.to_text())
+    return 0 if report.ok else 1
+
+
+def _cmd_review_prescriptions(args: argparse.Namespace) -> int:
+    """用药侧（闸门二）核查：禁忌 / 剂量 / 黑框警告 / 适应症候选。"""
+    from .drugs import review_prescriptions
+    from .catalog import resolve_version_key
+
+    case = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    region = args.region or case.get("region")
+    service_date = args.date or case.get("service_date")
+    if not region or not service_date:
+        print("错误：业务件必须自带参保地（region）与服务日期（service_date），CLI 不做默认值",
+              file=sys.stderr)
+        return 1
+    with session_scope() as session:
+        key = resolve_version_key(session, region, service_date)
+        if not key.resolved:
+            print(f"版本未唯一解析，已按 HB-1 阻断：{key.blocked_reason}", file=sys.stderr)
+            return 1
+        result = review_prescriptions(
+            session, case.get("prescriptions", []), key,
+            allergies=case.get("allergies", []),
+            diagnoses=case.get("diagnoses", []),
+        )
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    return 0 if result.coverage.get("undetermined_prescriptions", 0) == 0 else 1
 
 
 def _cmd_query_catalog(args: argparse.Namespace) -> int:
@@ -228,6 +279,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--region", default=None)
     p.add_argument("--date", default=None)
     p.set_defaults(func=_cmd_review_fee)
+
+    p = sub.add_parser("import-scope-elements", help="导入限定支付范围要素词典")
+    p.add_argument("--file", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_import_scope_elements)
+
+    p = sub.add_parser("import-labels", help="导入药品说明书结构化字段")
+    p.add_argument("--file", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_import_labels)
+
+    p = sub.add_parser("review-prescriptions", help="用药侧核查（禁忌/剂量/黑框/适应症候选）")
+    p.add_argument("--file", required=True, help="案件 JSON（含 prescriptions）")
+    p.add_argument("--region", default=None)
+    p.add_argument("--date", default=None)
+    p.set_defaults(func=_cmd_review_prescriptions)
 
     p = sub.add_parser("query-catalog", help="目录确定性查询")
     p.add_argument("--name", required=True, help="通用名 / 商品名 / 院内名")

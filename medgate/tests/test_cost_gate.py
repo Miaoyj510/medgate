@@ -11,6 +11,7 @@ from medgate.catalog.importer import (
     import_catalog,
     import_codes,
     import_price_standards,
+    import_scope_elements,
 )
 from medgate.catalog.version import resolve_version_key
 from medgate.coding.importer import import_code_links
@@ -35,6 +36,7 @@ def session(monkeypatch):
             import_aliases(SEED_DIR / "catalog_aliases.csv", s)
             import_code_links(SEED_DIR / "mappings_sample.csv", s)
             import_price_standards(SEED_DIR / "price_sample.csv", s)
+            import_scope_elements(SEED_DIR / "scope_elements_sample.csv", s)
             yield s
     finally:
         db.dispose_engine()
@@ -58,12 +60,15 @@ def test_gate_combines_three_checks(session):
     assert result.coverage["total_lines"] == 3
     assert result.coverage["covered_lines"] == 3
     assert result.coverage["undetermined_lines"] == 0
+    assert result.coverage["clean_lines"] == 2
+    assert result.coverage["clued_lines"] == 1
 
     categories = [c["category"] for c in result.clues]
     assert categories == ["支付范围不符"]        # 地高辛片：限定要素未命中
     clue = result.clues[0]
     assert clue["rule_code"] == "COST-SCOPE-002"
-    assert "心力衰竭" in clue["detail"]["missed_elements"]
+    assert "心力衰竭" in clue["detail"]["missed_names"]
+    assert "E-HF-HF" in clue["detail"]["missed_elements"]
     assert clue["version_triple"].endswith("@NRDL-2025")
 
 
@@ -80,6 +85,8 @@ def test_over_limit_is_a_clue_but_still_covered(session):
 def test_unknown_scope_blocks_coverage_without_clue(session):
     """限定要素未登记 → 未判定：算未覆盖，且**不出**"支付范围不符"。"""
     case = _case()
+    # 病例侧没有诊断要素 → 支付范围未判定（没有数据 ≠ 不符合，R4-B2）
+    case["diagnoses"] = []
     case["lines"] = [{
         "line_ref": "L1", "local_code": "XY0005", "name": "注射用重组人干扰素",
         "spec": "100万IU", "price": 90.0, "unit": "支",

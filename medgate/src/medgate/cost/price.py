@@ -25,10 +25,10 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from ..models import CatalogEntry, PriceStandard
+from ..catalog.version import pick_price_standard
+from ..models import CatalogEntry
 
 PRICE_COMPLIANT = "compliant"
 PRICE_OVER_LIMIT = "over_limit"
@@ -85,14 +85,6 @@ class PriceEvaluation:
         }
 
 
-def _priority(region_code: str, region_codes: tuple[str, ...]) -> int:
-    """属地优先级：region_codes 的顺序即优先级（统筹区 > 省 > CN）。"""
-    try:
-        return len(region_codes) - region_codes.index(region_code)
-    except ValueError:
-        return -1
-
-
 def _to_decimal(value: Any) -> Decimal | None:
     """明细单价 → Decimal，**不做四舍五入**。
 
@@ -119,6 +111,7 @@ def evaluate_price(
     region_codes: tuple[str, ...] = ("CN",),
     source_ref: str | None = None,
     day: date | None = None,
+    catalog_version: str | None = None,
 ) -> PriceEvaluation:
     """判定一条费用明细的限价。
 
@@ -139,6 +132,13 @@ def evaluate_price(
             state=PRICE_MISSING_PRICE,
             reason="费用明细缺少单价，限价不可判定（要素缺失）",
         )
+    if price <= 0:
+        # 0 价与负价（红冲退费行）不是"合规"，而是要素异常，不能计入覆盖（R4-S6）
+        return PriceEvaluation(
+            state=PRICE_MISSING_PRICE,
+            line_price=price,
+            reason=f"单价为 {price}（零价或负价，可能是退费行），限价不适用，未判定",
+        )
 
     # 没有价格版本就无从判断哪一版适用 → 直接降级，不得当成 known（R2-B2 / R3-B2）
     if not price_version:
@@ -148,47 +148,27 @@ def evaluate_price(
             reason="未确定适用的价格版本，限价不可判定（降级，不阻断）",
         )
 
-    stmt = select(PriceStandard).where(
-        PriceStandard.catalog_entry_id == entry.id,
-        PriceStandard.price_version == price_version,
-        # 价格行自身的生效区间必须参与筛选（R2-B2）
-        PriceStandard.effective_from <= day,
-        or_(PriceStandard.effective_to.is_(None), PriceStandard.effective_to >= day),
+    # 价格行的挑选走**统一实现**，避免同一规则多处分叉（R4-B1）
+    std, ambiguous = pick_price_standard(
+        session, entry,
+        price_version=price_version,
+        region_codes=region_codes,
+        day=day,
+        catalog_version=catalog_version,
     )
-    if region_codes:
-        stmt = stmt.where(PriceStandard.region_code.in_(region_codes))
-    rows = list(session.scalars(stmt).all())
-    if not rows:
-        return PriceEvaluation(
-            state=PRICE_NO_PRICE_VERSION,
-            line_price=price,
-            price_version=price_version,
-            reason="该价格版本下没有生效的价格标准，限价不可判定（降级）",
-        )
-
-    # 属地优先级：统筹区 > 省份 > CN；同优先级仍多条 → 多义，不得取任意一条（R3-B2）
-    scored = sorted(
-        ((_priority(r.region_code, region_codes), r) for r in rows),
-        key=lambda x: x[0],
-        reverse=True,
-    )
-    top_priority = scored[0][0]
-    top = [std for prio, std in scored if prio == top_priority]
-    if len(top) > 1:
+    if ambiguous:
         return PriceEvaluation(
             state=PRICE_AMBIGUOUS,
             line_price=price,
             price_version=price_version,
-            unit=top[0].unit,
             reason="同一属地同日命中多条价格标准，限价不可判定（不得取任意一条）",
         )
-    std = top[0]
-    if std.limit_price is None:
+    if std is None:
         return PriceEvaluation(
             state=PRICE_NO_PRICE_VERSION,
             line_price=price,
-            price_version=std.price_version,
-            reason="价格标准缺少数值，限价不可判定（降级）",
+            price_version=price_version,
+            reason="该价格版本下没有生效且与目录版本相配的价格标准，限价不可判定（降级）",
         )
 
     # 2) 计价单位必须可比，否则不判超限
