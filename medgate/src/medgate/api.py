@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import unquote
 
@@ -133,12 +134,58 @@ def resolve_actor(
 
 # ============================= 应用工厂 =============================
 
+def _check_schema() -> tuple[bool, str, list[str]]:
+    """数据库可达性 + 关键表齐备（启动时算一次基线，就绪探针每次复核）。"""
+    from sqlalchemy import inspect as sa_inspect
+
+    from .models import Base
+
+    ok, detail = check_connection()
+    if not ok:
+        return False, detail, []
+    try:
+        with session_scope() as session:
+            existing = set(sa_inspect(session.get_bind()).get_table_names())
+        return True, detail, sorted(set(Base.metadata.tables) - existing)
+    except Exception as exc:  # noqa: BLE001
+        # 读不到表结构本身就是一种不可就绪状态，原因要带出来（只给异常类型，不带连接串）
+        return False, f"表结构检查失败（{type(exc).__name__}）", sorted(Base.metadata.tables)
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    """启动自检。
+
+    直接 `uvicorn medgate.api:app` 而**不走** `python -m medgate.serve` 时，
+    建表与种子灌入都不会发生——服务会"正常启动但每个请求都返回阻断"，
+    看起来像系统坏了，其实是 schema 没准备好。这里把这件事显式暴露：
+    缺表即 `/ready` 返回 503，容器探针据此不放流量进来。
+    """
+    ok, detail, missing = _check_schema()
+    app.state.db_ok = ok
+    app.state.db_detail = detail
+    app.state.missing_tables = missing
+    app.state.schema_ready = ok and not missing
+    yield
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="MedGate 双闸门前置核查",
         version="0.1.0",
         description=OUTPUT_DISCLAIMER,
+        lifespan=_lifespan,
     )
+
+    def _startup_check_unused() -> None:
+        """启动自检：数据库可达 + 关键表存在。
+
+        直接 `uvicorn medgate.api:app` 而**不走** `python -m medgate.serve` 时，
+        建表与种子灌入都不会发生——服务会"正常启动但每个请求都返回阻断"，
+        看起来像系统坏了，其实是 schema 没准备好。这里把这件事显式暴露出来：
+        缺表即 `/ready` 返回 503（容器探针据此判不健康）。
+        """
+        raise NotImplementedError  # 已由 _lifespan 取代
 
     @app.middleware("http")
     async def disclaimer_header(request: Request, call_next):
@@ -152,21 +199,39 @@ def create_app() -> FastAPI:
 
     @app.get("/health")
     def health() -> dict[str, Any]:
-        ok, detail = check_connection()
         settings = get_settings()
+        ok = bool(getattr(app.state, "db_ok", False))
+        missing = list(getattr(app.state, "missing_tables", []))
         return {
-            "status": "ok" if ok else "degraded",
-            "database": detail,
+            "status": "ok" if (ok and not missing) else "degraded",
+            "database": getattr(app.state, "db_detail", "未检查"),
+            "schema_ready": bool(getattr(app.state, "schema_ready", False)),
+            "missing_tables": missing[:8],
+            "missing_table_count": len(missing),
             "app_env": settings.app_env,
             "llm_enabled": settings.llm_enabled,
             "config": settings.public_fingerprint(),
+            "hint": "" if not missing else "跑 python -m medgate.serve 建表并按需灌种子",
         }
 
     @app.get("/ready")
     def ready() -> dict[str, Any]:
-        ok, detail = check_connection()
-        if not ok:
-            raise HTTPException(status_code=503, detail=detail)
+        """就绪 = 数据库可达**且**表结构齐备；每次请求实时复核。
+
+        不能只在启动时算一次：数据库启动后挂掉时，探针必须翻红。
+        """
+        ok, detail, missing = _check_schema()
+        app.state.db_ok = ok
+        app.state.db_detail = detail
+        app.state.missing_tables = missing
+        app.state.schema_ready = ok and not missing
+        if not app.state.schema_ready:
+            missing = list(getattr(app.state, "missing_tables", []))
+            raise HTTPException(status_code=503, detail=(
+                detail if not ok
+                else f"表结构未就绪，缺 {len(missing)} 张表："
+                     + "、".join(missing[:5]) + ("…" if len(missing) > 5 else "")
+            ))
         return {"status": "ready"}
 
     # ---------- 版本键与目录 ----------

@@ -38,6 +38,7 @@ SEED_CHAIN: list[tuple[str, str]] = [
     ("rule_batches", "rule_batch_sample.csv"),
     ("rule_candidates", "rule_candidates_sample.csv"),
     ("rule_codes", "rule_codes_sample.csv"),
+    ("signers", "signers_sample.csv"),
 ]
 
 
@@ -94,6 +95,7 @@ def load_seed_data() -> list[str]:
         import_ddi_scope,
         import_drug_labels,
     )
+    from .orchestration.signoff import import_signers
     from .rules import import_rule_batches, import_rule_candidates, import_rule_codes
 
     importers = {
@@ -110,6 +112,7 @@ def load_seed_data() -> list[str]:
         "rule_batches": import_rule_batches,
         "rule_candidates": import_rule_candidates,
         "rule_codes": import_rule_codes,
+        "signers": import_signers,
     }
     loaded: list[str] = []
     root = seed_dir()
@@ -124,20 +127,55 @@ def load_seed_data() -> list[str]:
     return loaded
 
 
-def run(*, host: str = "0.0.0.0", port: int = 8000) -> None:  # pragma: no cover
+def resolve_listen(*, host: str | None = None, port: int | None = None) -> tuple[str, int]:
+    """监听地址：显式入参 > 环境变量 > 默认值。
+
+    `.env.example` 与 `docker-compose.yml` 里都声明了 `API_HOST` / `API_PORT`，
+    启动器**必须真的读它们**——否则镜像里的端口配置是假的（第 9 轮自检发现）。
+    """
+    resolved_host = host or os.environ.get("API_HOST") or "0.0.0.0"
+    raw_port = port if port is not None else os.environ.get("API_PORT") or "8000"
+    try:
+        resolved_port = int(str(raw_port))
+    except ValueError as exc:
+        raise ValueError(f"API_PORT 必须是整数，收到 {raw_port!r}") from exc
+    if not 1 <= resolved_port <= 65535:
+        raise ValueError(f"API_PORT 超出范围：{resolved_port}")
+    return resolved_host, resolved_port
+
+
+def resolve_workers() -> int:
+    """worker 数：`MEDGATE_WORKERS`，0 表示按 (2×CPU+1) 自动。"""
+    raw = os.environ.get("MEDGATE_WORKERS", "1")
+    try:
+        workers = int(str(raw))
+    except ValueError as exc:
+        raise ValueError(f"MEDGATE_WORKERS 必须是整数，收到 {raw!r}") from exc
+    if workers <= 0:
+        # 并发目标 50~100（PRD 13.8.6）：单机按 (2×CPU+1) 起，
+        # 生产仍要靠多副本横向扩，而不是把 worker 开到把内存压爆。
+        workers = (os.cpu_count() or 2) * 2 + 1
+    return workers
+
+
+def run(*, host: str | None = None, port: int | None = None) -> None:  # pragma: no cover
     import uvicorn
 
     report = bootstrap()
     for warning in report["warnings"]:
         print(f"[warn] {warning}", file=sys.stderr)
-    workers = int(os.environ.get("MEDGATE_WORKERS", "1"))
-    # 并发目标 50~100（PRD 13.8.6）：单机按 (2×CPU + 1) 起 worker，
-    # 由 MEDGATE_WORKERS 显式覆盖；本机开发态保持 1。
-    if workers <= 0:
-        workers = (os.cpu_count() or 2) * 2 + 1
-    uvicorn.run("medgate.api:app", host=host, port=port,
-                workers=workers if workers > 1 else None,
-                reload=(report["app_env"] == "dev" and workers == 1))
+    resolved_host, resolved_port = resolve_listen(host=host, port=port)
+    workers = resolve_workers()
+    dev = report["app_env"] == "dev"
+    uvicorn.run(
+        "medgate.api:app",
+        host=resolved_host,
+        port=resolved_port,
+        workers=workers if workers > 1 else None,
+        # reload 只在开发态且单 worker 时开，且只盯包目录，避免整仓监听
+        reload=dev and workers == 1,
+        reload_dirs=[str(Path(__file__).resolve().parent)] if (dev and workers == 1) else None,
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -163,6 +163,37 @@ def register_signer(
     return {"ok": True, "created": True}
 
 
+def import_signers(path, session: Session) -> Any:
+    """从登记表批量导入签核人资格（试点/演示环境的初始化入口）。
+
+    没有这一步，新部署的库里**一个资格都没有**，任何人都签不了核。
+    返回与其它导入器一致的 `ImportReport`，便于统一统计与打印。
+    生产应改由真实账户体系供给（PRD 9.8 权限模型）。
+    """
+    from ..catalog.importer import ImportReport, RowIssue, read_rows
+
+    report = ImportReport(source=str(path))
+    for idx, raw in read_rows(path):
+        report.total_rows += 1
+        row = {str(k).strip(): ("" if v is None else str(v).strip())
+               for k, v in raw.items()}
+        actor = row.get("签核人") or row.get("actor") or ""
+        role = row.get("角色") or row.get("role") or ""
+        source = row.get("来源") or row.get("source") or None
+        if not actor or not role:
+            report.invalid += 1
+            report.issues.append(RowIssue(idx, "error", "签核人",
+                                          "缺少签核人或角色，该行不入库", raw))
+            continue
+        result = register_signer(session, actor, role, source_ref=source)
+        if result.get("created"):
+            report.inserted += 1
+        else:
+            report.updated += 1
+    session.flush()
+    return report
+
+
 def open_case(
     session: Session,
     case_result,

@@ -285,6 +285,22 @@ def _cmd_appeal_decide(args) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _cmd_import_signers(args: argparse.Namespace) -> int:
+    """从登记表批量导入签核人资格（运维侧初始化）。
+
+    服务面**故意不提供** `POST /signers`：权限模型接入前，
+    开一个无鉴权的资格写入接口等于让任何人都能自造签核资格。
+    资格只能由库外（本命令或种子灌入）供给。
+    """
+    from .orchestration.signoff import import_signers
+
+    with session_scope() as session:
+        report = import_signers(args.file, session)
+    print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) if args.json
+          else report.to_text())
+    return 0 if report.ok else 1
+
+
 def _cmd_register_signer(args: argparse.Namespace) -> int:
     """登记签核人资格（HB-9「含代签」的前置，权限模型接入前的唯一入口）。
 
@@ -452,6 +468,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--conclusion", required=True, choices=["agree", "reject", "escalate"])
     p.add_argument("--reason", required=True, help="签核理由（必填）")
     p.set_defaults(func=_cmd_sign)
+
+    p = sub.add_parser("import-signers", help="批量导入签核人资格登记表")
+    p.add_argument("--file", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_import_signers)
 
     p = sub.add_parser("register-signer", help="登记签核人资格（签核前置）")
     p.add_argument("--actor", required=True, help="签核人")

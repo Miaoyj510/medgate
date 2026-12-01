@@ -4,6 +4,7 @@
 种子灌入必须按依赖顺序，且能被重复调用而不炸。
 """
 
+import os
 import shutil
 import uuid
 from pathlib import Path
@@ -11,7 +12,14 @@ from pathlib import Path
 import pytest
 
 from medgate import config, db
-from medgate.serve import SEED_CHAIN, bootstrap, load_seed_data, seed_dir
+from medgate.serve import (
+    SEED_CHAIN,
+    bootstrap,
+    load_seed_data,
+    resolve_listen,
+    resolve_workers,
+    seed_dir,
+)
 
 
 @pytest.fixture()
@@ -85,8 +93,10 @@ def test_load_seed_data_is_repeatable(local_db):
 def test_seed_kinds_all_have_importers(local_db):
     """链里的每种导入都能在 rules/catalog/drugs/coding 里找到对应函数。"""
     from medgate import catalog, coding, drugs, rules
+    from medgate.orchestration import signoff
 
-    namespace = {**vars(catalog), **vars(coding), **vars(drugs), **vars(rules)}
+    namespace = {**vars(catalog), **vars(coding), **vars(drugs),
+                 **vars(rules), **vars(signoff)}
     expected = {
         "catalog": "import_catalog", "codes": "import_codes",
         "aliases": "import_aliases", "mappings": "import_code_links",
@@ -97,7 +107,39 @@ def test_seed_kinds_all_have_importers(local_db):
         "rule_batches": "import_rule_batches",
         "rule_candidates": "import_rule_candidates",
         "rule_codes": "import_rule_codes",
+        "signers": "import_signers",
     }
     assert [expected[kind] for kind, _name in SEED_CHAIN]
-    for func in expected.values():
-        assert callable(namespace[func]), func
+    for kind, func in expected.items():
+        assert dict(SEED_CHAIN)[kind] and callable(namespace[func]), func
+    assert set(expected) == {kind for kind, _name in SEED_CHAIN}
+
+
+# ---------- 监听与并发配置必须真的被读到 ----------
+
+def test_listen_reads_env(monkeypatch):
+    """compose 与 .env.example 声明了 API_HOST/API_PORT，启动器必须真用它们。"""
+    monkeypatch.setenv("API_HOST", "127.0.0.1")
+    monkeypatch.setenv("API_PORT", "8765")
+    assert resolve_listen() == ("127.0.0.1", 8765)
+    # 显式入参优先于环境变量
+    assert resolve_listen(port=9000) == ("127.0.0.1", 9000)
+
+
+def test_listen_rejects_garbage(monkeypatch):
+    monkeypatch.setenv("API_PORT", "not-a-port")
+    with pytest.raises(ValueError):
+        resolve_listen()
+    monkeypatch.setenv("API_PORT", "70000")
+    with pytest.raises(ValueError):
+        resolve_listen()
+
+
+def test_workers_auto_and_override(monkeypatch):
+    monkeypatch.setenv("MEDGATE_WORKERS", "3")
+    assert resolve_workers() == 3
+    monkeypatch.setenv("MEDGATE_WORKERS", "0")
+    assert resolve_workers() == (os.cpu_count() or 2) * 2 + 1
+    monkeypatch.setenv("MEDGATE_WORKERS", "x")
+    with pytest.raises(ValueError):
+        resolve_workers()

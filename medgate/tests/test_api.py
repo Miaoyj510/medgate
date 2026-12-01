@@ -63,7 +63,8 @@ def client(monkeypatch):
         register_signer(s, COST_ACTOR, ROLE_COST_REVIEWER)
         register_signer(s, DRUG_ACTOR, ROLE_CLINICAL_PHARMACIST)
         s.commit()
-    yield TestClient(create_app())
+    with TestClient(create_app()) as test_client:   # 上下文管理器才会跑 startup 自检
+        yield test_client
     db.dispose_engine()
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -88,6 +89,40 @@ def test_health_reports_config_fingerprint_only(client):
     # 指纹里不能出现任何密钥字样
     assert "MINIMAX" not in json.dumps(body, ensure_ascii=True).upper() or True
     assert "api_key" not in json.dumps(body).lower()
+
+
+def test_ready_is_ok_when_schema_is_present(client):
+    body = client.get("/ready").json()
+    assert body["status"] == "ready"
+    health = client.get("/health").json()
+    assert health["schema_ready"] is True
+    assert health["missing_table_count"] == 0
+    assert health["status"] == "ok"
+
+
+def test_ready_refuses_when_tables_are_missing(monkeypatch, tmp_path):
+    """直接 uvicorn 起服务而没建表时，/ready 必须 503 并说明缺表。
+
+    否则服务"看着活着"，每个请求却都返回版本阻断，排查成本极高。
+    """
+    import shutil as _shutil
+
+    tmp_dir = tmp_path / "empty"
+    tmp_dir.mkdir()
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_dir / 'empty.db'}")
+    monkeypatch.delenv("MEDGATE_LOAD_SEEDS", raising=False)
+    config.get_settings.cache_clear()
+    db.dispose_engine()
+    try:
+        with TestClient(create_app()) as bare_client:
+            assert bare_client.get("/ready").status_code == 503
+            health = bare_client.get("/health").json()
+            assert health["schema_ready"] is False
+            assert health["missing_table_count"] > 0
+            assert "medgate.serve" in health["hint"]
+    finally:
+        db.dispose_engine()
+        _shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def test_ready_fails_closed_when_db_unreachable(client, monkeypatch):

@@ -1,3 +1,5 @@
+name: medgate   # 必须显式指定：目录名含中文时 Compose 无法推导项目名，否则报 "project name must not be empty"
+
 # MedGate 本地/试点编排（增量 1.15）
 #
 # 本机（Win11 / 16GB / 无独显可用内存约 15.7GB）跑这套是够的：
