@@ -43,12 +43,40 @@ SEED_CHAIN: list[tuple[str, str]] = [
 
 
 def seed_dir() -> Path:
-    """种子目录：容器内 `/app/medgate/seed`，本机为仓库内 `medgate/seed`。"""
+    """定位种子目录。
+
+    优先级：`MEDGATE_SEED_DIR` > 镜像内的 `/app/medgate/seed` >
+    源码仓库里的 `medgate/seed`。
+
+    真机踩过的坑：`pip install ./medgate` 之后包被装进 site-packages，
+    按 `__file__` 的相对层级找种子**一个都找不到**，
+    于是 `MEDGATE_LOAD_SEEDS=1` 静默什么都没灌，服务照样 healthy，
+    但每个请求都返回"没有生效的目录版本"。所以这里必须支持显式路径，
+    并由 `load_seed_data()` 在找不到时**直接报错**而不是跳过。
+    """
+    override = os.environ.get("MEDGATE_SEED_DIR")
+    if override:
+        # 显式指定就**只用这个**：指错了要当场失败，
+        # 悄悄回退到别处会让部署方以为灌的是自己准备的那套种子。
+        path = Path(override)
+        if not path.is_dir():
+            raise FileNotFoundError(f"MEDGATE_SEED_DIR 指向的目录不存在：{path}")
+        return path
+
+    candidates: list[Path] = []
     here = Path(__file__).resolve()
-    for candidate in (here.parents[2] / "seed", here.parents[3] / "seed"):
-        if candidate.exists():
+    candidates.append(Path("/app/medgate/seed"))
+    candidates.extend([
+        here.parents[2] / "seed",
+        here.parents[3] / "seed",
+        Path.cwd() / "medgate" / "seed",
+        Path.cwd() / "seed",
+    ])
+    for candidate in candidates:
+        if candidate.is_dir() and any(candidate.glob("*.csv")):
             return candidate
-    return here.parents[2] / "seed"
+    # 找不到时返回第一个候选，交给调用方报错（不要静默返回空目录）
+    return candidates[-1]
 
 
 def bootstrap(*, load_seeds: bool | None = None) -> dict[str, Any]:
@@ -62,6 +90,7 @@ def bootstrap(*, load_seeds: bool | None = None) -> dict[str, Any]:
         "llm_enabled": settings.llm_enabled,
         "config": settings.public_fingerprint(),
         "seeds_loaded": [],
+        "schema_ready": False,
         "warnings": [],
     }
     if not ok:
@@ -69,10 +98,18 @@ def bootstrap(*, load_seeds: bool | None = None) -> dict[str, Any]:
         return report
 
     db_module.init_db()
+    report["schema_ready"] = True
     if load_seeds is None:
         load_seeds = os.environ.get("MEDGATE_LOAD_SEEDS", "").lower() in ("1", "true", "yes")
     if load_seeds:
-        report["seeds_loaded"] = load_seed_data()
+        try:
+            report["seeds_loaded"] = load_seed_data()
+        except OSError as exc:
+            # 明确要求灌种子却灌不进去 = 部署故障，不能只留一行 stderr
+            report["connected"] = report["connected"]
+            report["schema_ready"] = False
+            report["warnings"].append(f"种子灌入失败：{exc}")
+            return report
     else:
         report["warnings"].append(
             "未灌入种子数据（MEDGATE_LOAD_SEEDS=1 可灌入脱敏样例）")
@@ -114,15 +151,20 @@ def load_seed_data() -> list[str]:
         "rule_codes": import_rule_codes,
         "signers": import_signers,
     }
-    loaded: list[str] = []
     root = seed_dir()
+    if not root.is_dir():
+        raise FileNotFoundError(
+            f"种子目录不存在：{root}（可用 MEDGATE_SEED_DIR 指定绝对路径）")
+    missing = [name for _kind, name in SEED_CHAIN if not (root / name).exists()]
+    if missing:
+        # 静默跳过会让"灌了种子"的假象保留下来，必须当场失败
+        raise FileNotFoundError(
+            f"种子文件缺失 {len(missing)} 个：{'、'.join(missing)}（种子目录 {root}）")
+
+    loaded: list[str] = []
     with db_module.session_scope() as session:
         for kind, filename in SEED_CHAIN:
-            path = root / filename
-            if not path.exists():
-                print(f"跳过（文件不存在）：{filename}", file=sys.stderr)
-                continue
-            report = importers[kind](path, session)
+            report = importers[kind](root / filename, session)
             loaded.append(f"{filename}:{report.inserted + report.updated}")
     return loaded
 

@@ -3,7 +3,11 @@
 # 本机（Win11 / i5-1135G7 / 16GB / Iris Xe）只跑 api + 判定内核：
 # 判定链路是纯 Python 规则引擎，不加载模型，内存占用与显卡无关；
 # 大模型走云端 API Key（MiniMax），容器内**不做推理**。
-FROM python:3.12-slim AS base
+# 基础镜像可参数化：默认 3.12-slim；离线或受限环境可用
+# --build-arg PYTHON_BASE=3.11-slim 复用本地已有镜像（pyproject 要求 >=3.11，
+# CI 同时跑 3.11/3.12，两个版本都是受支持目标）。
+ARG PYTHON_BASE=3.12-slim
+FROM python:${PYTHON_BASE} AS base
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -16,11 +20,16 @@ WORKDIR /app
 COPY medgate/pyproject.toml ./medgate/pyproject.toml
 COPY medgate/src ./medgate/src
 COPY medgate/seed ./medgate/seed
-RUN pip install ./medgate
+# 构建期可通过 --build-arg PIP_INDEX_URL 指向内网镜像源（院内私有化部署场景，PRD 13.8.7）
+ARG PIP_INDEX_URL=https://pypi.org/simple
+RUN pip install --index-url "${PIP_INDEX_URL}" ./medgate
 
 # 非 root 运行（PRD 13.8.4：最小权限）
+# /app/data 与 /data 都要归运行用户：SQLite 场景下挂载点常写 /data，
+# 只建 /app/data 会让容器以 PermissionError 起不来（真机跑出来的坑）
 RUN useradd --create-home --shell /usr/sbin/nologin medgate \
- && mkdir -p /app/data && chown -R medgate:medgate /app
+ && mkdir -p /app/data /data \
+ && chown -R medgate:medgate /app /data
 USER medgate
 
 ENV DATABASE_URL=postgresql+psycopg://medgate:medgate@db:5432/medgate \

@@ -37,6 +37,11 @@ def local_db(monkeypatch):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def test_bootstrap_marks_schema_ready(local_db):
+    report = bootstrap(load_seeds=False)
+    assert report["schema_ready"] is True
+
+
 def test_bootstrap_creates_schema_without_seeds(local_db):
     report = bootstrap(load_seeds=False)
     assert report["connected"] is True
@@ -143,3 +148,52 @@ def test_workers_auto_and_override(monkeypatch):
     monkeypatch.setenv("MEDGATE_WORKERS", "x")
     with pytest.raises(ValueError):
         resolve_workers()
+
+
+# ---------- 种子定位必须能在安装态/容器态成立 ----------
+
+def test_seed_dir_finds_csv_files(local_db):
+    """种子目录必须真的能找到、且确实含 CSV（镜像内曾因相对层级错位而全量落空）。"""
+    root = seed_dir()
+    assert root.is_dir()
+    assert list(root.glob("*.csv"))
+
+
+def test_seed_dir_honours_explicit_override(monkeypatch, tmp_path):
+    seed_path = tmp_path / "myseeds"
+    seed_path.mkdir()
+    (seed_path / "catalog_sample.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    monkeypatch.setenv("MEDGATE_SEED_DIR", str(seed_path))
+    assert seed_dir() == seed_path
+    # 空目录也算显式指定，不回退
+    empty = tmp_path / "empty-dir"
+    empty.mkdir()
+    monkeypatch.setenv("MEDGATE_SEED_DIR", str(empty))
+    assert seed_dir() == empty
+
+
+def test_load_seed_data_fails_loudly_on_missing_files(monkeypatch, tmp_path):
+    """缺种子文件必须抛错，不能"跳过"后让服务看起来已就绪。"""
+    empty = tmp_path / "empty-seeds"
+    empty.mkdir()
+    (empty / "placeholder.csv").write_text("x\n", encoding="utf-8")
+    monkeypatch.setenv("MEDGATE_SEED_DIR", str(empty))
+    with pytest.raises(FileNotFoundError) as err:
+        load_seed_data()
+    assert "种子文件缺失" in str(err.value)
+
+
+def test_bootstrap_reports_seed_failure_not_fake_ready(monkeypatch, local_db):
+    """MEDGATE_LOAD_SEEDS=1 但灌不进去时，bootstrap 必须报 schema_ready=False。"""
+    missing_dir = local_db / "nope"
+    monkeypatch.setenv("MEDGATE_SEED_DIR", str(missing_dir))
+    report = bootstrap(load_seeds=True)
+    assert report["schema_ready"] is False
+    assert any("种子灌入失败" in w for w in report["warnings"])
+
+
+def test_explicit_seed_dir_is_not_silently_fallback(monkeypatch, tmp_path):
+    """显式指定的种子目录无效时必须报错，不能悄悄改用仓库里那份。"""
+    monkeypatch.setenv("MEDGATE_SEED_DIR", str(tmp_path / "typo-dir"))
+    with pytest.raises(FileNotFoundError):
+        seed_dir()
