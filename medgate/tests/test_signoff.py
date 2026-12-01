@@ -95,8 +95,9 @@ def test_role_mismatch_is_refused(session):
                   actor="张药师", conclusion="agree", reason="看过")
     assert result["ok"] is False
     assert result["hard_block"] == "HB-9"
-    assert not sign(session, record.case_id, gate="cost", role="医保办审核员",
-                    actor="李医保", conclusion="agree", reason="x")["ok"] is False
+    ok = sign(session, record.case_id, gate="cost", role="医保办审核员",
+              actor="李医保", conclusion="agree", reason="已核")
+    assert ok["ok"] is True
 
 
 def test_missing_reason_is_refused(session):
