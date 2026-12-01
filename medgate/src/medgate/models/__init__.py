@@ -25,6 +25,7 @@ from .appeal import (
     EvidencePack,
 )
 from .base import Base
+from .extraction import ElementExtraction
 from .case import (
     CASE_APPEALED,
     CASE_APPEAL_PACKET,
@@ -115,6 +116,7 @@ from .catalog import (
 
 __all__ = [
     "Base",
+    "ElementExtraction",
     "CANDIDATE_BOUND",
     "CANDIDATE_CLASSIFIED",
     "CANDIDATE_CONFIRMED",
@@ -208,3 +210,4 @@ __all__ = [
     "SEVERITY_MODERATE",
     "SEVERITY_SEVERE",
 ]
+

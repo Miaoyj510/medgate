@@ -340,6 +340,32 @@ def _cmd_review_prescriptions(args: argparse.Namespace) -> int:
     return 0 if result.coverage.get("undetermined_prescriptions", 0) == 0 else 1
 
 
+def _cmd_extract_elements(args: argparse.Namespace) -> int:
+    """要素抽取（增量 1.19）：只抽要素，不做判定。
+
+    模型未启用（LLM_MODE=stub 或没配 API Key）时按 DG-10 走纯规则模式，
+    本命令直接打印降级说明并返回非零 —— 不假装抽过。
+    """
+    from .orchestration.intake import run_intake
+
+    material = Path(args.file).read_text(encoding="utf-8")
+    case_id = args.case_id
+    with session_scope() as session:
+        result = run_intake(
+            {"raw_material": material},
+            session=session,
+            case_id=case_id,
+        )
+    body = result.to_dict()
+    print(json.dumps(body, ensure_ascii=False, indent=2))
+    status = (body.get("extraction") or {}).get("status")
+    if status in ("disabled", "failed"):
+        return 1
+    if status == "degraded":
+        return 2
+    return 0
+
+
 def _cmd_query_catalog(args: argparse.Namespace) -> int:
     """目录确定性查询（精确匹配 / 候选集 / 未判定原因）。"""
     from .catalog import query_catalog, resolve_version_key
@@ -510,6 +536,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--region", default=None)
     p.add_argument("--date", default=None)
     p.set_defaults(func=_cmd_review_prescriptions)
+
+    p = sub.add_parser("extract-elements",
+                       help="要素抽取（只抽要素，不判定；模型未启用时报降级）")
+    p.add_argument("--file", required=True, help="原始病程 / 处方文本文件")
+    p.add_argument("--case-id", default=None)
+    p.set_defaults(func=_cmd_extract_elements)
 
     p = sub.add_parser("query-catalog", help="目录确定性查询")
     p.add_argument("--name", required=True, help="通用名 / 商品名 / 院内名")

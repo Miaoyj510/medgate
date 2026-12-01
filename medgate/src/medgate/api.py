@@ -66,6 +66,18 @@ class CaseIn(VersionKeyIn):
     allergies: list[str] | None = None
     diagnoses: list[dict[str, Any]] = Field(default_factory=list)
     declared_catalog_version: str | None = None
+    # 原始病程 / 处方文本（增量 1.19）。给了就走"受理与要素抽取"，
+    # 抽出的要素只作为闸门输入，判定结论仍由规则层产生。
+    raw_material: str | None = None
+
+
+class ExtractIn(BaseModel):
+    """独立的要素抽取请求（受理页 P1 的预览与补件用）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    raw_material: str = Field(..., min_length=1, description="原始病程 / 处方文本")
+    case_id: str | None = None
 
 
 class SignIn(BaseModel):
@@ -325,6 +337,26 @@ def create_app() -> FastAPI:
             }
         body["disclaimer"] = OUTPUT_DISCLAIMER
         _flag_degraded(response, body, "drug")
+        return body
+
+    # ---------- 受理与要素抽取（增量 1.19）----------
+
+    @app.post("/intake/extract")
+    def intake_extract(payload: ExtractIn, session: Session = Depends(get_session)):
+        """只做要素抽取，不做判定。
+
+        受理页（P1）要先给人看"抽到了哪些要素、哪些没抽到"，
+        确认或补件之后才进闸门。这个接口只跑抽取那一段。
+        """
+        from .orchestration.intake import run_intake
+
+        result = run_intake(
+            {"raw_material": payload.raw_material},
+            session=session,
+            case_id=payload.case_id,
+        )
+        body = result.to_dict()
+        body["disclaimer"] = OUTPUT_DISCLAIMER
         return body
 
     # ---------- 案件编排 ----------

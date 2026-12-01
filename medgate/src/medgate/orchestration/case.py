@@ -60,6 +60,7 @@ from ..cost.scope import SCOPE_NOT_MATCHED
 from ..db import session_scope
 from ..drugs.review import CONTRA_OK, review_prescriptions
 from ..models import CatalogVersion
+from .intake import run_intake
 
 # 费用侧"不支付"的判定集合（PRD 8.10 冲突类型 1）
 _NOT_PAID_STATES = {
@@ -90,6 +91,7 @@ class CaseResult:
     audit_ref: str = ""
     dropped_clues: int = 0
     audit_events: tuple[dict[str, Any], ...] = ()
+    intake: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -111,6 +113,7 @@ class CaseResult:
             "audit_ref": self.audit_ref,
             "dropped_clues": self.dropped_clues,
             "audit_events": list(self.audit_events),
+            "intake": dict(self.intake),
         }
 
 
@@ -454,6 +457,25 @@ def run_case(
     def _catalog_count(sess) -> int:
         return int(sess.scalar(select(func.count()).select_from(CatalogVersion)) or 0)
 
+    # --- 受理与要素抽取（增量 1.19，PRD 10.1 第 2 步）---
+    # 模型只抽要素，不出结论；抽出来的要素进闸门后仍由确定性规则判定。
+    # 没有原始材料 / 模型未启用时，本步骤不做任何事，链路与之前完全一致。
+    has_material = bool(str(case.get("raw_material") or "").strip())
+    if has_material and session is not None:
+        intake_result = run_intake(case, session=session, case_id=case_id)
+    elif has_material:
+        with session_scope() as probe_intake:
+            intake_result = run_intake(case, session=probe_intake, case_id=case_id)
+    else:
+        # 没有原始材料 → 抽取这一步整体跳过（status=skipped），
+        # 案件链路与"没有这一层"时完全一致。
+        intake_result = run_intake(case, session=None, case_id=case_id)
+    if intake_result is not None:
+        case = dict(case)
+        case["prescriptions"] = list(intake_result.prescriptions)
+        case["diagnoses"] = list(intake_result.diagnoses)
+        degradation_flags.extend(intake_result.degradation_flags)
+
     if session is not None:
         version_key = _resolve(session)
         catalog_count = _catalog_count(session)
@@ -475,6 +497,7 @@ def run_case(
                 version_key=version_key.to_dict(), hard_blocks=tuple(hard_blocks),
                 audit_ref=_audit_ref(case_id, version_key),
                 coverage={"reason": "医保目录未导入，费用侧与用药侧均未核"},
+                intake=(intake_result.to_dict() if intake_result is not None else {}),
             )
         if parallel and not _is_sqlite():
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -505,6 +528,7 @@ def run_case(
                 "undetermined_prescriptions": len(case.get("prescriptions") or []),
                 "reason": "版本键无法唯一解析（HB-1），两闸门均未执行",
             },
+            intake=(intake_result.to_dict() if intake_result is not None else {}),
         )
 
     declared = str(case.get("declared_catalog_version") or "").strip()
@@ -543,6 +567,7 @@ def run_case(
             handoff=_build_handoff(case_id, version_key.to_dict(), [], coverage,
                                    conflicts, [], [], audit_ref,
                                    ["版本声明冲突，需人工确认"]),
+            intake=(intake_result.to_dict() if intake_result is not None else {}),
         )
 
     # --- 闸门失败：必须影响案件状态（R6-B1）---
@@ -595,6 +620,9 @@ def run_case(
     governance = list(cost.get("governance_backlog") or []) + list(
         drug.get("governance_backlog") or []
     )
+    # 要素缺失（DG-4）进治理待办 → 人工走补件
+    if intake_result is not None:
+        governance.extend(intake_result.governance)
     # 用药侧降级（DDI / 说明书库不可用）
     drug_coverage = drug.get("coverage") or {}
     if not (drug_coverage.get("ddi_libraries") or []):
@@ -617,6 +645,8 @@ def run_case(
         "degradation_count": len(degradation_flags),
         "dropped_clues": dropped,
         "data_gap_count": len(governance),
+        # 要素缺失条数（DG-4）：受理页要显示"哪些要素没抽到、要补件"
+        "extraction_missing": len(intake_result.missing_elements) if intake_result else 0,
     }
 
     if hard_blocks:
@@ -664,6 +694,7 @@ def run_case(
         audit_ref=audit_ref,
         dropped_clues=dropped,
         audit_events=tuple(events),
+        intake=(intake_result.to_dict() if intake_result is not None else {}),
     )
 
 

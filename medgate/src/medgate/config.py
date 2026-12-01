@@ -41,10 +41,14 @@ class Settings(BaseSettings):
     seed_dir: str = Field(default="seed", description="目录 / 编码 / 规则种子目录")
 
     # --- 大模型（仅抽取、归类、说明三类辅助任务）---
-    llm_mode: str = Field(default="stub", description="stub（不外发）/ api（真实调用）")
+    llm_mode: str = Field(
+        default="stub",
+        description="stub / off（不外发，纯规则 + 人工）/ api（真实调用云端模型）",
+    )
     # 用 SecretStr：repr / 打印 / 异常栈带 locals 时都不会泄出明文（评审 S2）
     minimax_api_key: SecretStr = Field(default=SecretStr(""))
-    minimax_base_url: str = Field(default="https://api.minimaxi.com/v1")
+    # MiniMax 的 OpenAI 兼容端点（国内）。国际站为 https://api.minimax.io/v1
+    minimax_base_url: str = Field(default="https://api.minimaxi.chat/v1")
     minimax_model: str = Field(default="MiniMax-M2")
     minimax_timeout: float = Field(default=20.0)
     minimax_max_retries: int = Field(default=1)
@@ -71,8 +75,12 @@ class Settings(BaseSettings):
     @classmethod
     def _check_llm_mode(cls, v: str) -> str:
         v = v.strip().lower()
+        # off 与 stub 同义：都不外发。docker-compose 默认写的就是 off，
+        # 之前校验只认 stub/api，容器起来即抛 ValidationError（1.19 实测）。
+        if v == "off":
+            v = "stub"
         if v not in {"stub", "api"}:
-            raise ValueError(f"LLM_MODE 只能是 stub / api，收到 {v!r}")
+            raise ValueError(f"LLM_MODE 只能是 stub / off / api，收到 {v!r}")
         return v
 
     @property

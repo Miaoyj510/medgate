@@ -67,6 +67,7 @@ GOV_UNIT_INCOMPARABLE = "剂量单位不可比"
 GOV_ELEMENT_UNREGISTERED = "适应症要素未登记"
 GOV_DDI_NOT_COVERED = "DDI 库未覆盖该药对"
 GOV_KEYWORDS_MISSING = "说明书未登记过敏原关键词"
+GOV_INFO_MISSING = "要素缺失"          # LLM 抽取缺字段（DG-4）
 
 # ================= 预留（尚未产出该类别线索）=================
 # 「说明书缺失」原先作为线索类别存在，第 5 轮评审指出它是数据缺口而非违规，
@@ -180,3 +181,30 @@ OUTPUT_DISCLAIMER = (
 OUTPUT_DISCLAIMER_SCOPE = (
     "未判定条目表示本轮依据不足，不得读作「没有问题」，也不得读作「存在问题」。"
 )
+
+
+# ================= LLM 要素抽取层（增量 1.19）=================
+# 大模型只做抽取 / 归类 / 依据说明三类辅助任务，**不产出任何判定结论**
+# （PRD 14.5 Prompt 使用纪律 / LB-1 / NFR-01）。下面这几个编号只用于
+# 「抽取过程本身的健康度」，不是审核结论。
+
+# 抽取结果里的要素类别（受控枚举，模型输出越界的键一律丢弃）
+EXTRACT_DRUG = "drug"              # 药品要素
+EXTRACT_DIAGNOSIS = "diagnosis"    # 诊断要素
+EXTRACT_FIELDS = (EXTRACT_DRUG, EXTRACT_DIAGNOSIS)
+
+# 患者材料里的指令性语句 → 标注 UNTRUSTED_CONTENT，不进入指令通道（HB-8）
+GUARD_UNTRUSTED = "UNTRUSTED_CONTENT"
+
+# 模型输出里出现的「结论类」键 → 视为越权，直接丢弃并计数
+# （模型不参与判定：它没有资格说"合规 / 违规 / 应拒付"）
+VERDICT_KEYS = (
+    "结论", "是否合规", "是否违规", "合规", "违规", "拒付", "通过", "不通过",
+    "conclusion", "verdict", "compliant", "compliance", "is_valid", "decision",
+    "should_reject", "recommendation",
+)
+
+# 降级编号（PRD 8.8）
+DG_EXTRACTION_MISSING = "DG-4"     # 抽取失败或输出缺字段 → 重试 1 次后出「要素缺失」清单
+DG_MODEL_UNAVAILABLE = "DG-10"     # 模型服务不可用 → 纯规则 + 人工模式
+
