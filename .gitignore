@@ -37,3 +37,6 @@ Thumbs.db
 # 独立 worktree 目录（不入库）
 .worktrees/
 医疗项目-review/
+
+# 本地提交信息临时文件
+.git_commit_msg.txt
