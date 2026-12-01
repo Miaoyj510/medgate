@@ -28,7 +28,7 @@ for _stream in (sys.stdout, sys.stderr):
             pass
 
 from medgate import config, db  # noqa: E402
-from medgate.coding import import_code_links, review_fee_lines  # noqa: E402
+from medgate.coding import import_code_links, review_lines  # noqa: E402
 from medgate.cost import run_cost_gate  # noqa: E402
 from medgate.drugs import (  # noqa: E402
     import_ddi_libraries,
@@ -78,15 +78,15 @@ EXPECTED = {
     "invalid": 3,
     "warnings": 1,
     "versions": {"NRDL-2024": 5, "NRDL-2025": 16},
-    "codes_inserted": 11,
+    "codes_inserted": 14,
     "aliases_inserted": 6,
-    "mappings_inserted": 12,
+    "mappings_inserted": 13,
     "fee_covered": 2,
     "fee_undetermined": 2,
     "fee_backlog": 2,
     "prices_inserted": 12,
-    "gate_covered": 3,
-    "gate_total": 3,
+    "gate_covered": 4,
+    "gate_total": 4,
     "gate_clues": 1,
     "scope_elements_inserted": 10,
     "drug_labels_inserted": 5,
@@ -163,7 +163,7 @@ def main() -> int:
 
             # 费用侧编码核查：覆盖 / 未判定 / 待办池
             fee_lines = json.loads(FEE_LINES.read_text(encoding="utf-8"))
-            fee_result = review_fee_lines(session, fee_lines, key_new)
+            fee_result = review_lines(session, fee_lines, key_new)
             case = json.loads(FEE_CASE.read_text(encoding="utf-8"))
             gate_result = run_cost_gate(session, case["lines"], key_new,
                                         diagnoses=case.get("diagnoses"))
@@ -290,16 +290,29 @@ def main() -> int:
         for f in failures:
             print("  -", f)
         return 1
+    # 文案从**实际值**渲染：此前硬编码，种子一变就与真实行为对不上
+    # （连续八轮出现文档漂移的同一个根因，R6-S10）
     print(
-        "冒烟通过：目录 24 行 → 入库 21 / 异常 3 / 警告 1；"
-        "编码 11 条；别名 6 条；映射 12 条；"
-        "费用编码核查 覆盖 2 / 未判定 2 / 待办 2；价格标准 12 条；"
-        "闸门一组合 覆盖 3/3、线索 1（支付范围不符）；"
-        "要素词典 10 条、说明书 5 条、DDI 库 1 个、规则 4 条、库覆盖 7 条；"
-        "用药侧 4 张处方（已核 4、带线索 4）、DDI 药对 3 对（已核 3、发现 1）；"
-        "编排：状态 needs_human、冲突 3 处、线索 6 条；"
-        "双岗签核 G1_PENDING→G1_BOTH_SIGNED（单岗不得归档、跨闸冲突未裁决不得归档）；"
-        "申诉：六层证据包 6 层、结论「撤销线索」→G1_SIGNED_OVERRIDE；"
+        f"冒烟通过：目录 {report.total_rows} 行 → 入库 {report.inserted} / "
+        f"异常 {report.invalid} / 警告 {len(report.warnings)}；"
+        f"编码 {code_report.inserted} 条；别名 {alias_report.inserted} 条；"
+        f"映射 {mapping_report.inserted} 条；"
+        f"费用编码核查 覆盖 {actual['fee_covered']} / 未判定 {actual['fee_undetermined']} / "
+        f"待办 {actual['fee_backlog']}；价格标准 {price_report.inserted} 条；"
+        f"闸门一组合 覆盖 {actual['gate_covered']}/{actual['gate_total']}、"
+        f"线索 {actual['gate_clues']}（支付范围不符）；"
+        f"要素词典 {scope_report.inserted} 条、说明书 {label_report.inserted} 条、"
+        f"DDI 库 {ddi_library_report.inserted} 个、规则 {ddi_rule_report.inserted} 条、"
+        f"库覆盖 {ddi_scope_report.inserted} 条；"
+        f"用药侧 {actual['rx_total']} 张处方（已核 {actual['rx_covered']}、"
+        f"带线索 {actual['rx_clued']}）、DDI 药对 {actual['ddi_pairs_total']} 对"
+        f"（已核 {actual['ddi_pairs_checked']}、发现 {actual['ddi_findings']}）；"
+        f"编排：状态 {actual['case_status']}、冲突 {actual['case_conflicts']} 处、"
+        f"线索 {actual['case_clues']} 条；"
+        f"双岗签核 {actual['signoff_status_pending']}→{actual['signoff_status_both']}"
+        "（单岗不得归档、跨闸冲突未裁决不得归档）；"
+        f"申诉：六层证据包 {actual['appeal_layers']} 层、"
+        f"结论「撤销线索」→{actual['appeal_case_status']}；"
         "版本键 2026-03-14→NRDL-2025、2025-12-31→NRDL-2024、2023-06-01 阻断。"
     )
     print("用例统计（每个测试文件的 def test_ 数）：")

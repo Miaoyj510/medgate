@@ -28,6 +28,8 @@ CODE_AMBIGUOUS = "编码体系歧义"
 INFO_MISSING = "信息缺失"
 SCOPE_VIOLATION = "支付范围不符"   # 类别（线索用）；状态常量在 scope.py
 LIMIT_OVER = "限价不符"
+PROTOCOL_OUT = "协议期外"           # 协议期外的支付状态不可判定（FR-CAT-07）
+PRICE_ITEM_MISALIGNED = "价格项目版本不对齐"  # 立项指南新旧项目映射（FR-COST-08）
 
 # ================= 已启用：用药侧（闸门二）线索类别 =================
 DRUG_CONTRAINDICATION = "配伍禁忌"
@@ -42,6 +44,8 @@ RULE_CODE = "COST-CODE-004"
 RULE_INFO = "COST-INFO-005"
 RULE_SCOPE = "COST-SCOPE-002"
 RULE_LIMIT = "COST-LIMIT-003"
+RULE_PROTOCOL = "COST-PROTOCOL-008"
+RULE_PRICE_ITEM = "COST-PRICEITEM-009"
 RULE_CONTRAINDICATION = "DRUG-CONTRA-001"
 RULE_DOSE = "DRUG-DOSE-003"
 RULE_INTERACTION = "DRUG-DDI-002"

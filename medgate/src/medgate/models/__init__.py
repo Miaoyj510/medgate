@@ -93,7 +93,7 @@ from .code_mapping import (
     DiagnosisMapping,
     ServiceItemMapping,
 )
-from .coding import CODE_SYSTEMS, CodeMapping
+from .coding import CODE_SYSTEMS, CodeDiff, CodeMapping
 from .catalog import (
     MAX_LENGTHS,
     CatalogAlias,
@@ -101,6 +101,7 @@ from .catalog import (
     CatalogDiff,
     CatalogEntry,
     DrugProtocol,
+    PriceItemMapping,
     PriceStandard,
 )
 
@@ -176,6 +177,7 @@ __all__ = [
     "DiagnosisMapping",
     "ServiceItemMapping",
     "CODE_SYSTEMS",
+    "CodeDiff",
     "CodeMapping",
     "MAX_LENGTHS",
     "CatalogAlias",
@@ -183,6 +185,7 @@ __all__ = [
     "CatalogDiff",
     "CatalogEntry",
     "DrugProtocol",
+    "PriceItemMapping",
     "PriceStandard",
     "SEVERITIES",
     "SEVERITY_CONTRAINDICATED",

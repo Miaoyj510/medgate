@@ -349,6 +349,37 @@ def validate_row(row: dict[str, Any], row_no: int) -> list[RowIssue]:
     return issues
 
 
+def _sync_protocol(session: Session, entry: CatalogEntry, raw_period: str | None) -> None:
+    """把目录里的「协议期」列落成 `drug_protocol` 行（FR-CAT-07）。
+
+    目录文件里协议期是一列（如 `2026-12-31`），本项目按**协议期截止日**解释，
+    协议期起始取条目自身的生效日。落成行之后，协议期判定才有数据可依——
+    此前 `drug_protocol` 表**从未被写入过**，判定分支永远走不到。
+    """
+    from ..models import DrugProtocol
+
+    text = (raw_period or "").strip()
+    end = _parse_date(text) if text else None
+    existing = session.scalars(
+        select(DrugProtocol).where(DrugProtocol.catalog_entry_id == entry.id)
+    ).first()
+    if not text:
+        if existing is not None:
+            session.delete(existing)
+        return
+    if existing is None:
+        session.add(DrugProtocol(
+            catalog_entry_id=entry.id,
+            protocol_start=entry.effective_from,
+            protocol_end=end,
+            scope_text=text,
+        ))
+        return
+    existing.protocol_start = entry.effective_from
+    existing.protocol_end = end
+    existing.scope_text = text
+
+
 def _to_entry(row: dict[str, Any]) -> CatalogEntry:
     price_public = _parse_bool(row.get("price_public"))
     if price_public is None:
@@ -452,12 +483,16 @@ def import_catalog(
         ).first()
         if existing is None:
             session.add(entry)
+            session.flush()
+            _sync_protocol(session, entry, row.get("protocol_period"))
             report.inserted += 1
             report.by_version[entry.catalog_version] = report.by_version.get(entry.catalog_version, 0) + 1
         else:
             for attr in ("effective_from", "effective_to", "class_flag", "restriction_text",
                          "limit_price", "price_public", "protocol_period", "source_ref"):
                 setattr(existing, attr, getattr(entry, attr))
+            session.flush()
+            _sync_protocol(session, existing, row.get("protocol_period"))
             report.updated += 1
             report.by_version[entry.catalog_version] = report.by_version.get(entry.catalog_version, 0) + 1
     session.flush()

@@ -113,6 +113,7 @@ def test_seed_kinds_all_have_importers(local_db):
         "rule_candidates": "import_rule_candidates",
         "rule_codes": "import_rule_codes",
         "signers": "import_signers",
+        "price_item_mappings": "import_price_item_mappings",
     }
     assert [expected[kind] for kind, _name in SEED_CHAIN]
     for kind, func in expected.items():

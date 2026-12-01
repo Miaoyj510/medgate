@@ -144,8 +144,8 @@ def test_mapping_import_is_idempotent(session):
     """重复导入映射表应更新而非重复插入（与目录导入同一纪律）。"""
     report = import_code_links(MAPPINGS, session)
     assert report.inserted == 0
-    assert report.updated == 12
-    assert report.total_rows == 12
+    assert report.updated == 13          # 含新增的 ICD-9-CM3 诊断映射
+    assert report.total_rows == 13
 
 
 def test_code_name_mismatch_is_invalid(session):

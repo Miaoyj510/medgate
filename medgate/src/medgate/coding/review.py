@@ -22,7 +22,13 @@ from sqlalchemy.orm import Session
 
 from ..catalog.query import PURPOSE_CLASS, query_catalog
 from ..catalog.version import VersionKey, assert_resolved
-from ..models import MAPPING_DRUG, CodeMapping, CodeMappingLink
+from ..codes import PRICE_ITEM_MISALIGNED, RULE_PRICE_ITEM
+from ..models import (
+    MAPPING_DRUG,
+    CodeMapping,
+    CodeMappingLink,
+    ServiceItemMapping,
+)
 
 # 类别与规则编号统一从 medgate.codes 取（R5-S6：此前这里与 price.py 各定义一份，
 # 值相同、两处定义，接 1.13 台账时仍要扫五个文件）
@@ -76,6 +82,7 @@ class FeeLineReview:
     mapped_code: str | None = None
     covered: bool = False
     clues: tuple[CodingClue, ...] = ()
+    price_item_alignment: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -85,6 +92,7 @@ class FeeLineReview:
             "mapped_code": self.mapped_code,
             "covered": self.covered,
             "clues": [c.to_dict() for c in self.clues],
+            "price_item_alignment": self.price_item_alignment,
         }
 
 
@@ -130,6 +138,18 @@ def _lookup_code(
     return valid[0], systems
 
 
+def code_system_of(session: Session, code: str, day: date) -> str | None:
+    """某个医保码属于哪个编码体系（费用侧按体系分流判定用）。
+
+    服务项目与耗材**不适用**药品目录与药品限价；把它们当药品去查目录，
+    每一行都会误报"目录不符"（第 1.16 轮联调发现）。
+    """
+    entry, systems = _lookup_code(session, code, None, day)
+    if entry is not None:
+        return entry.code_system
+    return systems[0] if systems else None
+
+
 def _lookup_links(
     session: Session, mapping_type: str, local_code: str, day: date
 ) -> list[CodeMappingLink]:
@@ -140,6 +160,43 @@ def _lookup_links(
         )
     ).all()
     return [r for r in rows if _valid_at(day, r.effective_from, r.effective_to)]
+
+
+
+
+PRICE_ITEM_SYSTEM = "医疗服务项目"
+
+
+def _price_item_alignment(session: Session, code: str, day: date) -> dict[str, Any] | None:
+    """价格项目的新旧版本对齐（FR-COST-08）。
+
+    立项指南附「新项目 ↔ 旧项目」映射表，明细里仍写旧项目号时要能说明
+    它对应哪个新项目；旧项目已停用而新项目尚未在编码库生效时，明细不可判定。
+    """
+    from ..models import PriceItemMapping
+
+    rows = session.scalars(
+        select(PriceItemMapping).where(PriceItemMapping.old_code == code)
+        .order_by(PriceItemMapping.id)
+    ).all()
+    valid = [
+        r for r in rows
+        if (r.effective_from is None or r.effective_from <= day)
+        and (r.effective_to is None or r.effective_to >= day)
+    ]
+    if not valid:
+        return None
+    mapping = valid[-1]
+    new_entry, _systems = _lookup_code(session, mapping.new_code, PRICE_ITEM_SYSTEM, day)
+    return {
+        "old_code": mapping.old_code,
+        "new_code": mapping.new_code,
+        "old_name": mapping.old_name,
+        "new_name": mapping.new_name,
+        "guide_batch": mapping.guide_batch,
+        "new_code_active": new_entry is not None,
+        "source_ref": mapping.source_ref,
+    }
 
 
 def review_fee_lines(
@@ -172,6 +229,7 @@ def review_fee_lines(
         triple = version_key.version_triple
         mapped_code: str | None = None
         undetermined: str | None = None
+        price_item_alignment: dict[str, Any] | None = None
 
         # 1) 医保码来源：直接给出 > 院内码映射
         link_system: str | None = None
@@ -311,6 +369,38 @@ def review_fee_lines(
                         ))
                         undetermined = undetermined or "编码与药品名称不一致，需人工确认"
 
+                # 3.5) 价格项目版本对齐（FR-COST-08）
+                if entry is not None and entry.code_system == PRICE_ITEM_SYSTEM:
+                    alignment = _price_item_alignment(session, mapped_code, day)
+                    if alignment is not None:
+                        if not alignment["new_code_active"]:
+                            undetermined = undetermined or (
+                                f"价格项目 {alignment['old_code']} 已按立项指南"
+                                f"（批次 {alignment['guide_batch'] or '未标注'}）换版为 "
+                                f"{alignment['new_code']}，但新项目在编码库中尚无生效版本，"
+                                "明细需补件对齐"
+                            )
+                            clues.append(CodingClue(
+                                category=PRICE_ITEM_MISALIGNED,
+                                rule_code=RULE_PRICE_ITEM,
+                                quote=(f"旧项目 {alignment['old_code']}"
+                                       f"（{alignment['old_name'] or '未标注'}）对应新项目 "
+                                       f"{alignment['new_code']}"
+                                       f"（{alignment['new_name'] or '未标注'}）"),
+                                source_ref=alignment["source_ref"]
+                                or "price_item_mapping（立项指南新旧项目映射）",
+                                version_triple=triple, confidence=0.85,
+                                undetermined_reason=undetermined,
+                                detail=alignment,
+                            ))
+                            backlog.append({
+                                "line_ref": line_ref, "local_code": local_code,
+                                "name": name, "reason": "价格项目版本不对齐",
+                                "hint": "按立项指南换版补录新项目编码后重新提交",
+                            })
+                        else:
+                            price_item_alignment = alignment
+
                 # 4) 甲乙类一致性：编码库标识 vs 目录条目标识
                 cat = query_catalog(session, name=name, purpose=PURPOSE_CLASS,
                                     version_key=version_key)
@@ -337,6 +427,7 @@ def review_fee_lines(
         reviews.append(FeeLineReview(
             line_ref=line_ref, name=name, local_code=local_code, mapped_code=mapped_code,
             covered=is_covered, clues=tuple(clues),
+            price_item_alignment=price_item_alignment,
         ))
 
     total = len(lines)
@@ -350,4 +441,208 @@ def review_fee_lines(
         lines=tuple(reviews),
         coverage=coverage,
         mapping_backlog=tuple(backlog),
+    )
+
+SERVICE_ITEM_TYPE = "service_item"
+
+
+def review_service_items(
+    session: Session,
+    lines: list[dict[str, Any]],
+    version_key: VersionKey,
+) -> FeeReviewResult:
+    """**医疗服务项目**明细的编码核查（FR-CAT-03 / FR-COST-08）。
+
+    服务项目不在药品目录里，走的是 M4「院内收费项目 ↔ 医疗服务项目编码」映射
+    （`service_item_mapping`），不是药品映射表。此前费用侧只查药品映射，
+    服务项目明细**必然**报"未找到生效的医保编码映射"。
+
+    还要核**立项指南的新旧项目对应**（FR-COST-08）：明细写的是旧项目号时，
+    要说明它对应哪个新项目；旧项目已停用而新项目在编码库尚未生效 → 未判定。
+    """
+    assert_resolved(version_key)
+    day = version_key.service_date
+    reviews: list[FeeLineReview] = []
+    backlog: list[dict[str, Any]] = []
+    reasons: dict[str, int] = {}
+    covered = 0
+    triple = version_key.version_triple
+
+    for index, line in enumerate(lines, start=1):
+        name = (line.get("name") or "").strip()
+        local_code = (line.get("local_code") or "").strip() or None
+        line_ref = str(line.get("line_ref") or f"S{index}")
+        clues: list[CodingClue] = []
+        undetermined: str | None = None
+        mapped_code: str | None = None
+        alignment: dict[str, Any] | None = None
+
+        links = [
+            r for r in session.scalars(
+                select(ServiceItemMapping).where(
+                    ServiceItemMapping.local_code == local_code
+                )
+            ).all() if _valid_at(day, r.effective_from, r.effective_to)
+        ] if local_code else []
+        if not links:
+            undetermined = (f"院内收费项目码 {local_code} 没有生效的服务项目映射"
+                            if local_code else "缺少院内收费项目码，要素缺失")
+            clues.append(CodingClue(
+                category=CATEGORY_INFO_MISSING, rule_code=RULE_CODE_MISSING,
+                quote=f"服务项目明细缺少有效的院内项目映射（{local_code or '未提供'}）",
+                source_ref="service_item_mapping（服务项目映射表）",
+                version_triple=triple, confidence=0.95,
+                undetermined_reason=undetermined,
+                detail={"local_code": local_code, "name": name},
+            ))
+            backlog.append({"line_ref": line_ref, "local_code": local_code,
+                            "name": name, "reason": "服务项目映射缺失",
+                            "hint": "补录院内收费项目 ↔ 医疗服务项目编码映射"})
+        else:
+            primary = [r for r in links if r.service_code]
+            if len(primary) > 1:
+                undetermined = f"院内项目 {local_code} 映射到多个医疗服务项目编码且无主用标记"
+                clues.append(CodingClue(
+                    category=CATEGORY_CODE_INVALID, rule_code=RULE_CODE_INVALID,
+                    quote=f"院内项目 {local_code} 映射到 {len(primary)} 个医疗服务项目编码",
+                    source_ref="service_item_mapping（服务项目映射表）",
+                    version_triple=triple, confidence=0.85,
+                    undetermined_reason=undetermined,
+                    detail={"local_code": local_code,
+                            "candidates": [r.service_code for r in primary]},
+                ))
+                backlog.append({"line_ref": line_ref, "local_code": local_code,
+                                "name": name, "reason": "服务项目映射不唯一",
+                                "hint": "保留唯一主用映射"})
+            else:
+                link = primary[0]
+                mapped_code = link.service_code
+                entry, hit_systems = _lookup_code(session, mapped_code,
+                                                  PRICE_ITEM_SYSTEM, day)
+                if entry is None:
+                    undetermined = f"医疗服务项目编码 {mapped_code} 在编码库中无生效版本"
+                    clues.append(CodingClue(
+                        category=CATEGORY_CODE_INVALID, rule_code=RULE_CODE_INVALID,
+                        quote=f"医疗服务项目编码 {mapped_code} 在编码库中不存在或不在生效期内",
+                        source_ref="code_mapping（编码库）",
+                        version_triple=triple, confidence=0.95,
+                        undetermined_reason=undetermined,
+                        detail={"code": mapped_code, "service_date": day.isoformat()},
+                    ))
+                    backlog.append({"line_ref": line_ref, "local_code": local_code,
+                                    "name": name, "reason": "服务项目编码不在生效期内",
+                                    "hint": "核对编码库月度版本与该编码的生效区间"})
+                else:
+                    if link.old_service_code:
+                        mapping = _price_item_alignment(session, link.old_service_code, day)
+                        if mapping is None:
+                            alignment = {
+                                "old_code": link.old_service_code, "new_code": None,
+                                "guide_batch": None, "new_code_active": False,
+                                "note": "该旧项目号尚未在立项指南映射表中登记",
+                            }
+                            undetermined = undetermined or (
+                                f"明细使用的旧项目号 {link.old_service_code} 尚未在立项指南"
+                                "映射表中登记，项目版本无法对齐"
+                            )
+                            clues.append(CodingClue(
+                                category=PRICE_ITEM_MISALIGNED, rule_code=RULE_PRICE_ITEM,
+                                quote=f"旧项目 {link.old_service_code} 未登记对应的新项目",
+                                source_ref="price_item_mapping（立项指南新旧项目映射）",
+                                version_triple=triple, confidence=0.8,
+                                undetermined_reason=undetermined,
+                                detail=alignment,
+                            ))
+                            backlog.append({
+                                "line_ref": line_ref, "local_code": local_code,
+                                "name": name, "reason": "旧项目号未登记新项目对应",
+                                "hint": "补录立项指南新旧项目映射后重新提交",
+                            })
+                        else:
+                            alignment = mapping
+                            if not mapping["new_code_active"]:
+                                undetermined = undetermined or (
+                                    f"价格项目 {mapping['old_code']} 已按立项指南换版为 "
+                                    f"{mapping['new_code']}，但新项目在编码库中尚无生效版本"
+                                )
+                                clues.append(CodingClue(
+                                    category=PRICE_ITEM_MISALIGNED,
+                                    rule_code=RULE_PRICE_ITEM,
+                                    quote=(f"旧项目 {mapping['old_code']} 对应新项目 "
+                                           f"{mapping['new_code']}"),
+                                    source_ref=mapping["source_ref"]
+                                    or "price_item_mapping（立项指南新旧项目映射）",
+                                    version_triple=triple, confidence=0.85,
+                                    undetermined_reason=undetermined,
+                                    detail=mapping,
+                                ))
+                                backlog.append({
+                                    "line_ref": line_ref, "local_code": local_code,
+                                    "name": name, "reason": "价格项目版本不对齐",
+                                    "hint": "按立项指南换版补录新项目编码后重新提交",
+                                })
+
+        is_covered = mapped_code is not None and not undetermined
+        if is_covered:
+            covered += 1
+        else:
+            key = undetermined or "其他未判定"
+            reasons[key] = reasons.get(key, 0) + 1
+        reviews.append(FeeLineReview(
+            line_ref=line_ref, name=name, local_code=local_code, mapped_code=mapped_code,
+            covered=is_covered, clues=tuple(clues), price_item_alignment=alignment,
+        ))
+
+    total = len(lines)
+    return FeeReviewResult(
+        lines=tuple(reviews),
+        coverage={
+            "covered_lines": covered,
+            "total_lines": total,
+            "undetermined_lines": total - covered,
+            "reasons": reasons,
+        },
+        mapping_backlog=tuple(backlog),
+    )
+
+def review_lines(
+    session: Session,
+    lines: list[dict[str, Any]],
+    version_key: VersionKey,
+    *,
+    mapping_type: str = MAPPING_DRUG,
+) -> FeeReviewResult:
+    """费用明细的编码核查**统一入口**：按明细类型分流后合并结果。
+
+    药品 / 耗材走药品映射表（`code_mapping_link`），服务项目走 M4
+    （`service_item_mapping`）——服务项目不在药品目录里，
+    用药品映射去查它必然报"未找到生效的医保编码映射"。
+    """
+    for index, item in enumerate(lines, start=1):
+        item.setdefault("line_ref", f"L{index}")
+    drug_lines = [
+        item for item in lines
+        if str(item.get("mapping_type") or "").strip().lower() != SERVICE_ITEM_TYPE
+    ]
+    service_lines = [item for item in lines if item not in drug_lines]
+    drug = review_fee_lines(session, drug_lines, version_key, mapping_type=mapping_type)
+    service = review_service_items(session, service_lines, version_key)
+    merged = {row.line_ref: row for row in list(drug.lines) + list(service.lines)}
+    covered = sum(1 for row in merged.values() if row.covered)
+    reasons: dict[str, int] = {}
+    for row in merged.values():
+        if not row.covered:
+            reason = next((c.undetermined_reason for c in row.clues
+                           if c.undetermined_reason), "其他未判定")
+            reasons[reason] = reasons.get(reason, 0) + 1
+    return FeeReviewResult(
+        lines=tuple(merged[ref] for ref in (item.get("line_ref") for item in lines)
+                     if ref in merged),
+        coverage={
+            "covered_lines": covered,
+            "total_lines": len(lines),
+            "undetermined_lines": len(lines) - covered,
+            "reasons": reasons,
+        },
+        mapping_backlog=tuple(drug.mapping_backlog) + tuple(service.mapping_backlog),
     )

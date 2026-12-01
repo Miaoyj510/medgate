@@ -57,10 +57,11 @@ def test_gate_combines_three_checks(session):
     case = _case()
     result = _run(session, case)
 
-    assert result.coverage["total_lines"] == 3
-    assert result.coverage["covered_lines"] == 3
+    # L4 是医疗服务项目：目录/限价不适用，但编码与价格项目对齐要核（FR-COST-08）
+    assert result.coverage["total_lines"] == 4
+    assert result.coverage["covered_lines"] == 4
     assert result.coverage["undetermined_lines"] == 0
-    assert result.coverage["clean_lines"] == 2
+    assert result.coverage["clean_lines"] == 3
     assert result.coverage["clued_lines"] == 1
 
     categories = [c["category"] for c in result.clues]
@@ -79,7 +80,7 @@ def test_over_limit_is_a_clue_but_still_covered(session):
     result = _run(session, case)
     categories = [c["category"] for c in result.clues]
     assert "限价不符" in categories
-    assert result.coverage["covered_lines"] == 3
+    assert result.coverage["covered_lines"] == 4
 
 
 def test_unknown_scope_blocks_coverage_without_clue(session):

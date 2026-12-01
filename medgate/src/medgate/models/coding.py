@@ -9,9 +9,9 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 
-from sqlalchemy import Date, Index, String, UniqueConstraint
+from sqlalchemy import Date, DateTime, Index, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base
@@ -34,3 +34,34 @@ class CodeMapping(Base):
     effective_from: Mapped[date] = mapped_column(Date)
     effective_to: Mapped[date] = mapped_column(Date)
     source_ref: Mapped[str | None] = mapped_column(String(256))
+
+
+class CodeDiff(Base):
+    """编码库月度版本差异清单（FR-CAT-04）。
+
+    编码库月度更新，新版本到达时先算「新增 / 变更 / 停用」清单，
+    **不自动替换生产映射**（院内码 ↔ 医保码 的现行映射保持不变），
+    人工确认后才由 `approve_code_diff()` 推进。
+    """
+
+    __tablename__ = "code_diff"
+    __table_args__ = (
+        UniqueConstraint("from_version", "to_version", "change_type", "code_system",
+                        "code", name="uq_code_diff"),
+        Index("ix_code_diff_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    from_version: Mapped[str] = mapped_column(String(32))
+    to_version: Mapped[str] = mapped_column(String(32))
+    change_type: Mapped[str] = mapped_column(String(16))   # added / removed / changed
+    code_system: Mapped[str] = mapped_column(String(32))
+    code: Mapped[str] = mapped_column(String(32))
+    old_value: Mapped[str | None] = mapped_column(Text)
+    new_value: Mapped[str | None] = mapped_column(Text)
+    detail: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    reviewed_by: Mapped[str | None] = mapped_column(String(64))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    review_note: Mapped[str | None] = mapped_column(Text)
+    detected_at: Mapped[date | None] = mapped_column(Date)

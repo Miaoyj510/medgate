@@ -56,6 +56,18 @@ def get_engine() -> Engine:
             kwargs["connect_args"] = {"check_same_thread": False}
             ensure_sqlite_dir(settings.database_url)
         _engine = create_engine(settings.database_url, **kwargs)  # type: ignore[arg-type]
+        if settings.is_sqlite:
+            # SQLite **默认不执行外键约束**，与生产 PostgreSQL 行为不一致：
+            # 开发态删目录条目时协议期行会变成悬挂外键（NOT NULL 报错），
+            # 线上却是级联删除。这里显式打开，开发与生产同口径。
+            from sqlalchemy import event
+
+            @event.listens_for(_engine, "connect")
+            def _set_sqlite_pragma(dbapi_connection, connection_record):  # noqa: ANN001
+                cursor = dbapi_connection.cursor()
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.close()
+
     return _engine
 
 

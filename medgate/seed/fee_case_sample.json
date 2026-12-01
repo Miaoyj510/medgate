@@ -31,6 +31,15 @@
       "spec": "0.25g",
       "price": 0.35,
       "unit": "粒"
+    },
+    {
+      "line_ref": "L4",
+      "local_code": "FY0001",
+      "name": "静脉输液",
+      "spec": "",
+      "price": 5.0,
+      "unit": "次",
+      "mapping_type": "service_item"
     }
   ]
 }

@@ -26,9 +26,11 @@ from sqlalchemy.orm import Session
 
 from ..catalog.query import MATCH_CANDIDATE, MATCH_EXACT, PURPOSE_EXISTENCE, query_catalog
 from ..catalog.version import VersionKey, assert_resolved, canonical_region_codes
-from ..coding.review import review_fee_lines
+from ..coding.review import code_system_of, review_lines
 from ..codes import (
     CATEGORY_GROUP,
+    PROTOCOL_OUT,
+    RULE_PROTOCOL,
     CATALOG_CANDIDATE,
     CATALOG_NOT_FOUND,
     GROUP_ADVISORY,
@@ -36,6 +38,11 @@ from ..codes import (
     GROUP_VIOLATION,
     RULE_CATALOG,
     SUBJECT_FEE_LINE,
+)
+from .protocol import (
+    PROTOCOL_EXPIRED,
+    PROTOCOL_NOT_STARTED,
+    evaluate_protocol_status,
 )
 from .price import (
     PRICE_COMPLIANT,
@@ -93,7 +100,8 @@ def run_cost_gate(
     # 版本未唯一解析 → 直接阻断，不进入判定（R3-B5）
     assert_resolved(version_key)
     diagnoses = diagnoses or []
-    coding = review_fee_lines(session, lines, version_key)
+    # 按明细类型分流：药品/耗材走药品映射，服务项目走 M4 映射（FR-CAT-03 / FR-COST-08）
+    coding = review_lines(session, lines, version_key)
     coding_by_ref = {r.line_ref: r for r in coding.lines}
     regions = canonical_region_codes(version_key)
 
@@ -119,32 +127,70 @@ def run_cost_gate(
         if coding_row is not None:
             line_clues.extend(_annotate(c.to_dict(), line_ref) for c in coding_row.clues)
 
+        # --- 编码体系分流（FR-CAT-03 / FR-COST-08）---
+        # 服务项目、耗材、诊断类编码**不适用**药品目录与药品限价；
+        # 仍按药品去查目录会把每一行服务项目都误报成"目录不符"。
+        code_system = None
+        if coding_row is not None and coding_row.mapped_code:
+            code_system = code_system_of(session, coding_row.mapped_code,
+                                         version_key.service_date)
+        drug_like = code_system in (None, "药品分类与代码")
+
         # --- 目录（1.4）：未精确命中要出线索（R4-B7）---
         cat = query_catalog(session, name=name, spec=spec, purpose=PURPOSE_EXISTENCE,
-                            version_key=version_key)
-        entry = cat.entries[0].entry if cat.entries else None
-        catalog_ok = cat.match_type == MATCH_EXACT and entry is not None
-        if not catalog_ok:
+                            version_key=version_key) if drug_like else None
+        entry = cat.entries[0].entry if (cat is not None and cat.entries) else None
+        catalog_ok = bool(cat is not None and cat.match_type == MATCH_EXACT
+                          and entry is not None)
+        if not drug_like:
+            # 非药品行：目录比对不适用（服务项目不在药品目录里）
+            catalog_ok = True
+        if not catalog_ok and cat is not None:
             category = CATALOG_CANDIDATE if cat.match_type == MATCH_CANDIDATE else CATALOG_NOT_FOUND
             line_clues.append(_annotate({
                 "category": category,
                 "rule_code": RULE_CATALOG,
-                "quote": cat.undetermined_reason or f"目录版本 {version_key.catalog_version} 未精确命中「{name}」",
+                "quote": (cat.undetermined_reason if cat is not None else "")
+                or f"目录版本 {version_key.catalog_version} 未精确命中「{name}」",
                 "source_ref": f"drug_catalog（目录版本 {version_key.catalog_version}）",
                 "version_triple": version_key.version_triple,
                 "confidence": 0.9,
                 "undetermined_reason": None,
                 "detail": {
                     "name": name, "spec": spec,
-                    "match_type": cat.match_type,
-                    "candidates": [c.to_dict() for c in cat.candidates],
+                    "match_type": cat.match_type if cat is not None else "not_applicable",
+                    "candidates": [c.to_dict() for c in cat.candidates] if cat else [],
                 },
             }, line_ref))
             line_reasons.append(f"目录未精确命中（{cat.match_type}）")
 
-        # --- 支付范围（1.6）---
-        scope_state = SCOPE_UNKNOWN
-        if entry is not None and entry.restriction_text:
+        # --- 协议期（FR-CAT-07）：协议期外的支付状态不可判定 ---
+        if entry is not None:
+            protocol = evaluate_protocol_status(session, entry, version_key.service_date)
+            if protocol.state in (PROTOCOL_EXPIRED, PROTOCOL_NOT_STARTED):
+                line_reasons.append(protocol.reason or "协议期外，支付状态不可判定")
+                line_clues.append(_annotate({
+                    "category": PROTOCOL_OUT,
+                    "rule_code": RULE_PROTOCOL,
+                    "quote": protocol.scope_text or protocol.reason or "",
+                    "source_ref": entry.source_ref or "drug_protocol（协议期）",
+                    "version_triple": version_key.version_triple,
+                    "confidence": 0.9,
+                    "undetermined_reason": protocol.reason,
+                    "detail": {
+                        "name": name, "spec": spec,
+                        "protocol": protocol.to_dict(),
+                        "protocol_start": protocol.protocol_start.isoformat()
+                        if protocol.protocol_start else None,
+                        "protocol_end": protocol.protocol_end.isoformat()
+                        if protocol.protocol_end else None,
+                        "field": "drug_protocol",
+                    },
+                }, line_ref))
+
+        # --- 支付范围（1.6）：非药品行不适用 ---
+        scope_state = SCOPE_UNKNOWN if drug_like else "not_applicable"
+        if entry is not None and drug_like and entry.restriction_text:
             scope = evaluate_scope(
                 session,
                 restriction_text=entry.restriction_text,
@@ -159,11 +205,11 @@ def run_cost_gate(
                 line_reasons.append(scope.reason or "限定支付范围未判定")
                 governance.extend(scope.governance)
         elif entry is not None:
-            scope_state = SCOPE_NOT_RESTRICTED
+            scope_state = SCOPE_NOT_RESTRICTED if drug_like else "not_applicable"
 
-        # --- 限价（1.7）---
-        price_state = PRICE_UNKNOWN
-        if entry is not None:
+        # --- 限价（1.7）：药品才有限价；服务项目/耗材不适用 ---
+        price_state = PRICE_UNKNOWN if drug_like else "not_applicable"
+        if entry is not None and drug_like:
             price_eval = evaluate_price(
                 session,
                 entry=entry,
@@ -192,11 +238,19 @@ def run_cost_gate(
                 line_reasons.append(price_eval.reason or "限价未判定")
 
         code_ok = bool(coding_row and coding_row.covered)
-        scope_ok = scope_state in (SCOPE_NOT_RESTRICTED, SCOPE_MATCHED, SCOPE_NOT_MATCHED)
-        price_ok = price_state in (PRICE_COMPLIANT, PRICE_OVER_LIMIT)
-
+        # not_applicable = 该判定线对这一行不适用（服务项目/耗材没有药品目录与限价），
+        # 不适用**不等于**未判定，不能因此把行判成未覆盖。
+        scope_ok = scope_state in (SCOPE_NOT_RESTRICTED, SCOPE_MATCHED, SCOPE_NOT_MATCHED,
+                                   "not_applicable")
+        price_ok = price_state in (PRICE_COMPLIANT, PRICE_OVER_LIMIT, "not_applicable")
         if not code_ok:
-            line_reasons.append("编码未确定")
+            # 带上编码核查给出的**具体**原因，别把"为什么没定"压成一句话
+            detail_reason = None
+            for clue in (coding_row.clues if coding_row is not None else ()):
+                if clue.undetermined_reason:
+                    detail_reason = clue.undetermined_reason
+                    break
+            line_reasons.append(detail_reason or "编码未确定")
 
         is_covered = catalog_ok and code_ok and scope_ok and price_ok
         if is_covered:
@@ -213,7 +267,8 @@ def run_cost_gate(
                 reasons[reason] = reasons.get(reason, 0) + 1
 
         generic_name = entry.generic_name if entry is not None else (
-            cat.candidates[0].entry.generic_name if cat.candidates else name
+            cat.candidates[0].entry.generic_name
+            if (cat is not None and cat.candidates) else name
         )
         out_lines.append({
             "line_ref": line_ref,
@@ -223,7 +278,7 @@ def run_cost_gate(
             "dose": line.get("dose"),
             "dose_unit": line.get("dose_unit"),
             "dose_basis": line.get("dose_basis"),
-            "catalog_match": cat.match_type,
+            "catalog_match": cat.match_type if cat is not None else "not_applicable",
             "mapped_code": coding_row.mapped_code if coding_row else None,
             "scope_state": scope_state,
             "price_state": price_state,

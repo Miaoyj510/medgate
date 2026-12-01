@@ -185,3 +185,81 @@ def import_code_links(path: str | Path, session: Session) -> ImportReport:
                 report.updated += 1
     session.flush()
     return report
+
+PRICE_ITEM_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
+    "old_code": ("旧项目编码", "旧项目号", "old_code"),
+    "new_code": ("新项目编码", "新项目号", "new_code"),
+    "old_name": ("旧项目名称", "old_name"),
+    "new_name": ("新项目名称", "new_name"),
+    "guide_batch": ("立项指南批次", "指南批次", "guide_batch"),
+    "effective_from": ("生效日期", "开始日期"),
+    "effective_to": ("失效日期", "结束日期"),
+    "source_ref": ("来源", "数据来源", "出处"),
+}
+
+
+def import_price_item_mappings(path: str | Path, session: Session) -> ImportReport:
+    """导入立项指南的**新旧项目映射**（FR-COST-08）。
+
+    立项指南已印发 17 批并附新项目 ↔ 旧项目映射表；价格项目跨版本对齐靠这张表。
+    """
+    from ..models import PriceItemMapping
+
+    report = ImportReport(source=str(path))
+    seen: set[tuple[str, str]] = set()
+    for idx, raw_row in read_rows(path):
+        report.total_rows += 1
+        row: dict[str, Any] = {}
+        for key, value in raw_row.items():
+            name = str(key).strip()
+            internal = None
+            for field, aliases in PRICE_ITEM_FIELD_ALIASES.items():
+                if name in aliases:
+                    internal = field
+                    break
+            if internal is None:
+                continue
+            row[internal] = "" if value is None else str(value).strip()
+        old_code = row.get("old_code") or ""
+        new_code = row.get("new_code") or ""
+        problems: list[RowIssue] = []
+        if not old_code:
+            problems.append(RowIssue(idx, "error", "旧项目编码", "缺少旧项目编码", raw_row))
+        if not new_code:
+            problems.append(RowIssue(idx, "error", "新项目编码", "缺少新项目编码", raw_row))
+        report.issues.extend(problems)
+        if any(p.level == "error" for p in problems):
+            report.invalid += 1
+            continue
+        key = (old_code, row.get("guide_batch") or "")
+        if key in seen:
+            report.issues.append(RowIssue(idx, "error", "duplicate",
+                                          f"旧项目 {old_code} 在本文件内重复", raw_row))
+            report.invalid += 1
+            continue
+        seen.add(key)
+        exists = session.scalars(
+            select(PriceItemMapping).where(
+                PriceItemMapping.old_code == old_code,
+                PriceItemMapping.guide_batch == (row.get("guide_batch") or None),
+            )
+        ).first()
+        fields = {
+            "new_code": new_code,
+            "old_name": row.get("old_name") or None,
+            "new_name": row.get("new_name") or None,
+            "effective_from": _parse_date(row.get("effective_from")),
+            "effective_to": _parse_date(row.get("effective_to")),
+            "source_ref": row.get("source_ref") or None,
+        }
+        if exists is None:
+            session.add(PriceItemMapping(old_code=old_code,
+                                         guide_batch=row.get("guide_batch") or None,
+                                         **fields))
+            report.inserted += 1
+        else:
+            for field_name, value in fields.items():
+                setattr(exists, field_name, value)
+            report.updated += 1
+    session.flush()
+    return report

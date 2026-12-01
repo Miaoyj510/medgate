@@ -92,7 +92,8 @@ class CatalogEntry(Base):
     protocol_period: Mapped[str | None] = mapped_column(String(32))  # 导入暂存位
     source_ref: Mapped[str | None] = mapped_column(String(256))
 
-    protocol: Mapped["DrugProtocol"] = relationship(back_populates="entry", uselist=False)
+    protocol: Mapped["DrugProtocol"] = relationship(
+        back_populates="entry", uselist=False, passive_deletes=True)
     prices: Mapped[list["PriceStandard"]] = relationship(
         back_populates="entry", cascade="all, delete-orphan"
     )
@@ -133,7 +134,8 @@ class DrugProtocol(Base):
     protocol_end: Mapped[date | None] = mapped_column(Date)
     scope_text: Mapped[str | None] = mapped_column(Text)
 
-    entry: Mapped["CatalogEntry"] = relationship(back_populates="protocol")
+    entry: Mapped["CatalogEntry"] = relationship(
+        back_populates="protocol", passive_deletes=True)
 
 
 class PriceStandard(Base):
@@ -181,3 +183,27 @@ class CatalogDiff(Base):
     item_key: Mapped[str] = mapped_column(String(200))        # 通用名+剂型规格
     detail: Mapped[str | None] = mapped_column(Text)
     detected_at: Mapped[date | None] = mapped_column(Date)
+
+
+class PriceItemMapping(Base):
+    """医疗服务价格项目立项指南的新旧项目映射（FR-COST-08）。
+
+    立项指南已印发 17 批并附新项目 ↔ 旧项目映射表；价格项目跨版本对齐靠这张表，
+    用来在编码核查时说明"这条明细用的是旧项目号，对应新项目是哪个"。
+    """
+
+    __tablename__ = "price_item_mapping"
+    __table_args__ = (
+        UniqueConstraint("old_code", "guide_batch", name="uq_price_item_mapping"),
+        Index("ix_price_item_new", "new_code"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    old_code: Mapped[str] = mapped_column(String(32))
+    new_code: Mapped[str] = mapped_column(String(32))
+    old_name: Mapped[str | None] = mapped_column(String(128))
+    new_name: Mapped[str | None] = mapped_column(String(128))
+    guide_batch: Mapped[str | None] = mapped_column(String(32))   # 立项指南批次
+    effective_from: Mapped[date | None] = mapped_column(Date)
+    effective_to: Mapped[date | None] = mapped_column(Date)
+    source_ref: Mapped[str | None] = mapped_column(String(256))

@@ -39,6 +39,7 @@ SEED_CHAIN: list[tuple[str, str]] = [
     ("rule_candidates", "rule_candidates_sample.csv"),
     ("rule_codes", "rule_codes_sample.csv"),
     ("signers", "signers_sample.csv"),
+    ("price_item_mappings", "price_item_mappings_sample.csv"),
 ]
 
 
@@ -125,7 +126,7 @@ def load_seed_data() -> list[str]:
         import_price_standards,
         import_scope_elements,
     )
-    from .coding import import_code_links
+    from .coding import import_code_links, import_price_item_mappings
     from .drugs import (
         import_ddi_libraries,
         import_ddi_rules,
@@ -150,6 +151,7 @@ def load_seed_data() -> list[str]:
         "rule_candidates": import_rule_candidates,
         "rule_codes": import_rule_codes,
         "signers": import_signers,
+        "price_item_mappings": import_price_item_mappings,
     }
     root = seed_dir()
     if not root.is_dir():
