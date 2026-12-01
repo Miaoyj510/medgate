@@ -33,6 +33,7 @@ from .registry import (
 )
 from .report import (
     clue_outcomes,
+    rule_iteration_board,
     hit_distribution,
     record_clue_outcomes,
     record_hits,
@@ -73,6 +74,7 @@ __all__ = [
     "record_clue_outcomes",
     "record_hits",
     "record_human_finding",
+    "rule_iteration_board",
     "reject",
     "release",
     "rollback",

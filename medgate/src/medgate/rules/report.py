@@ -204,3 +204,62 @@ def suspected_false_positives(
                 "threshold": threshold,
             })
     return sorted(suspicious, key=lambda item: -item["reject_rate"])
+
+
+def rule_iteration_board(session: Session) -> dict[str, Any]:
+    """规则迭代看板（FR-APPEAL-05）。
+
+    与 FR-RULE-06 的误报清单**共享数据口径**：同一批规则命中与人工处置，
+    一边看"驳回率超阈值"，一边看"申诉结论如何"。
+
+    输出按规则号一行：影子命中数、申诉数、撤销 / 维持 / 修正规则分布、
+    驳回率、是否疑似误报。
+    """
+    from ..models import AppealRecord, ClueOutcome
+
+    hits = session.scalars(select(RuleHit)).all()
+    outcomes = session.scalars(select(ClueOutcome)).all()
+    appeals = session.scalars(select(AppealRecord)).all()
+
+    board: dict[str, dict[str, Any]] = {}
+
+    def _row(code: str) -> dict[str, Any]:
+        return board.setdefault(code, {
+            "rule_code": code, "hits": 0, "shadow_hits": 0, "agreed": 0,
+            "rejected": 0, "appeals": 0, "appeals_upheld": 0,
+            "appeals_withdrawn": 0, "appeals_rule_fix": 0,
+        })
+
+    for hit in hits:
+        row = _row(hit.rule_code)
+        row["hits"] += 1
+        if hit.shadow:
+            row["shadow_hits"] += 1
+    for outcome in outcomes:
+        row = _row(outcome.rule_code or "")
+        if outcome.outcome == "reject":
+            row["rejected"] += 1
+        else:
+            row["agreed"] += 1
+    for appeal in appeals:
+        code = appeal.clue_id.split(":")[-1] if appeal.clue_id else ""
+        row = _row(code)
+        row["appeals"] += 1
+        if appeal.decision == "撤销线索":
+            row["appeals_withdrawn"] += 1
+        elif appeal.decision == "维持":
+            row["appeals_upheld"] += 1
+        elif appeal.decision == "修正规则":
+            row["appeals_rule_fix"] += 1
+
+    for row in board.values():
+        reviewed = row["agreed"] + row["rejected"]
+        row["reject_rate"] = round(row["rejected"] / reviewed, 4) if reviewed else None
+        row["suspected_false_positive"] = bool(
+            row["reject_rate"] is not None and row["reject_rate"] > 0.3
+            and reviewed >= 3
+        )
+    return {
+        "rules": sorted(board.values(), key=lambda r: (-r["hits"], r["rule_code"])),
+        "note": "与 FR-RULE-06 的疑似误报清单共享口径（同一批命中与人工处置）",
+    }

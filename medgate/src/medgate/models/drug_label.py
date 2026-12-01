@@ -19,7 +19,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import Date, Index, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Date, Index, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base
@@ -46,6 +46,7 @@ class DrugLabel(Base):
     max_dose_per_day: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
     dose_unit: Mapped[str | None] = mapped_column(String(16))     # mg / g / 片…
     max_dose_per_single: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
+    max_duration_days: Mapped[int | None] = mapped_column(Integer)  # 疗程上限（FR-DRUG-01）
     indication_text: Mapped[str | None] = mapped_column(Text)
     indication_elements: Mapped[str | None] = mapped_column(Text)  # 逗号分隔的要素名
     boxed_warning: Mapped[str | None] = mapped_column(Text)

@@ -98,10 +98,11 @@ def test_load_seed_data_is_repeatable(local_db):
 def test_seed_kinds_all_have_importers(local_db):
     """链里的每种导入都能在 rules/catalog/drugs/coding 里找到对应函数。"""
     from medgate import catalog, coding, drugs, rules
+    from medgate.drugs import clinical_importer
     from medgate.orchestration import signoff
 
     namespace = {**vars(catalog), **vars(coding), **vars(drugs),
-                 **vars(rules), **vars(signoff)}
+                 **vars(rules), **vars(signoff), **vars(clinical_importer)}
     expected = {
         "catalog": "import_catalog", "codes": "import_codes",
         "aliases": "import_aliases", "mappings": "import_code_links",
@@ -114,6 +115,10 @@ def test_seed_kinds_all_have_importers(local_db):
         "rule_codes": "import_rule_codes",
         "signers": "import_signers",
         "price_item_mappings": "import_price_item_mappings",
+        "indications": "import_indications",
+        "high_alert": "import_high_alert_drugs",
+        "severity_policies": "import_severity_policies",
+        "hospital_constraints": "import_hospital_constraints",
     }
     assert [expected[kind] for kind, _name in SEED_CHAIN]
     for kind, func in expected.items():

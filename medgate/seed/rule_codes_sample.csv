@@ -10,4 +10,6 @@ DRUG-BOXED-006,DRUG-BOXED-006,国家两库规则批次（示例）,2026-01-01,,�
 DRUG-CONTRA-001,DRUG-CONTRA-001,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_CONTRAINDICATION；台账号待 1.13 上线后由规则维护岗替换
 DRUG-DDI-002,DRUG-DDI-002,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_INTERACTION；台账号待 1.13 上线后由规则维护岗替换
 DRUG-DOSE-003,DRUG-DOSE-003,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_DOSE；台账号待 1.13 上线后由规则维护岗替换
+DRUG-HIGHALERT-008,DRUG-HIGHALERT-008,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_HIGH_ALERT；台账号待 1.13 上线后由规则维护岗替换
+DRUG-HOSPITAL-009,DRUG-HOSPITAL-009,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_HOSPITAL；台账号待 1.13 上线后由规则维护岗替换
 DRUG-IND-004,DRUG-IND-004,国家两库规则批次（示例）,2026-01-01,,代码常量 RULE_INDICATION；台账号待 1.13 上线后由规则维护岗替换

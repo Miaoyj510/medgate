@@ -197,8 +197,19 @@ def _catalog_entries(
             CatalogEntry.generic_name.in_(sorted(names)),
         )
     ).all()
-    return [
-        {
+    from ..models import PriceStandard
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        limits = [
+            std.limit_price for std in session.scalars(
+                select(PriceStandard).where(
+                    PriceStandard.catalog_entry_id == row.id,
+                    PriceStandard.limit_price.isnot(None),
+                ).order_by(PriceStandard.id)
+            ).all()
+        ]
+        out.append({
             "generic_name": row.generic_name,
             "dosage_form": row.dosage_form,
             "spec": row.spec,
@@ -206,10 +217,11 @@ def _catalog_entries(
             "restriction_text": row.restriction_text,
             "class_flag": row.class_flag,
             "price_public": row.price_public,
+            # 限价数值也固化：目录改版后仍能复现"当时判的是多少钱"
+            "limit_prices": [str(v) for v in limits],
             "source_ref": row.source_ref,
-        }
-        for row in rows
-    ]
+        })
+    return out
 
 
 def _recall_snapshot(session: Session, case_id: str) -> tuple[AppealSnapshot | None, str]:
@@ -274,9 +286,15 @@ def _build_layers(payload: dict[str, Any], signoffs: list[dict[str, Any]],
     # —— 编码（按主体类型分支）——
     coding_layer: dict[str, Any] = {"subject_type": subject_type}
     if subject_type == "fee_line":
-        coding_layer["line"] = next(
+        line = next(
             (row for row in raw.get("lines", []) if row.get("line_ref") == subject_ref), None)
+        coding_layer["line"] = line
         coding_layer["chain"] = ["费用明细要素", "院内码", "医保编码", "编码库版本"]
+        coding_layer["mapping"] = {
+            "local_code": (line or {}).get("local_code"),
+            "line_ref": subject_ref,
+            "drug_name": (line or {}).get("name"),
+        }
     elif subject_type == "prescription":
         coding_layer["prescription"] = next(
             (row for row in raw.get("prescriptions", [])
@@ -285,6 +303,18 @@ def _build_layers(payload: dict[str, Any], signoffs: list[dict[str, Any]],
     else:
         coding_layer["prescriptions"] = raw.get("prescriptions", [])
         coding_layer["chain"] = ["处方要素", "名称归一", "药品对", "DDI 库版本"]
+        # 药对要定位到**两侧的具体处方**，不能给全量
+        pair_refs = [ref for ref in clue_ids if ref.startswith("drug_pair:")]
+        coding_layer["drug_pairs"] = [
+            {
+                "pair": ref,
+                "prescriptions": [
+                    row for row in raw.get("prescriptions", [])
+                    if any(str(row.get("rx_ref")) in ref for _ in (0,))
+                ],
+            }
+            for ref in pair_refs
+        ]
 
     # —— 目录条目 ——
     catalog_layer = {
@@ -455,6 +485,13 @@ def decide_appeal(
     if record is not None:
         record.status = DECISION_STATUS.get(decision, CASE_G2_PENDING)
         record.updated_at = _now()
+    if decision == APPEAL_CLUE_WITHDRAWN:
+        # 撤销线索要真正落到卷宗（FR-APPEAL-04），不只是改案件状态
+        withdraw_clue(
+            session, appeal.case_id, appeal.clue_id,
+            reason=reason or "申诉成立，撤销该线索",
+            appeal_id=appeal.id, withdrawn_by=decided_by,
+        )
 
     appeal.status = APPEAL_DECIDED
     appeal.decision = decision
@@ -478,6 +515,47 @@ def decide_appeal(
     session.flush()
     return {"ok": True, "status": appeal.status, "decision": decision,
             "case_status": record.status if record else ""}
+
+
+def withdraw_clue(
+    session: Session,
+    case_id: str,
+    clue_id: str,
+    *,
+    reason: str,
+    appeal_id: int | None = None,
+    withdrawn_by: str | None = None,
+) -> dict[str, Any]:
+    """把一条线索标记为**已撤销**（FR-APPEAL-04）。
+
+    此前「撤销线索」只改案件状态，那条线索本身还在结果里——
+    撤销必须落到卷宗上，否则界面仍会把它当现行线索展示。
+    """
+    from ..models import WithdrawnClue
+
+    exists = session.scalars(
+        select(WithdrawnClue).where(
+            WithdrawnClue.case_id == case_id, WithdrawnClue.clue_id == clue_id
+        )
+    ).first()
+    if exists is not None:
+        return {"ok": True, "already": True, "clue_id": clue_id}
+    session.add(WithdrawnClue(
+        case_id=case_id, clue_id=clue_id, appeal_id=appeal_id,
+        reason=reason, withdrawn_by=withdrawn_by, withdrawn_at=datetime.now(),
+    ))
+    session.flush()
+    return {"ok": True, "already": False, "clue_id": clue_id}
+
+
+def withdrawn_clues(session: Session, case_id: str) -> dict[str, str]:
+    """该案件已被撤销的线索 → {clue_id: 撤销理由}。"""
+    from ..models import WithdrawnClue
+
+    rows = session.scalars(
+        select(WithdrawnClue).where(WithdrawnClue.case_id == case_id)
+    ).all()
+    return {row.clue_id: row.reason or "" for row in rows}
 
 
 def appeal_status(session: Session, appeal_id: int) -> dict[str, Any]:

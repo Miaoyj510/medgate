@@ -40,11 +40,12 @@ def old_schema_db(monkeypatch):
     # 模拟老结构：重建一张不含剂型列与单次剂量列的 drug_label
     # （drug_label 的唯一键含 dosage_form，SQLite 不允许 DROP 被唯一索引引用的列，
     #   所以走 create-as-select + drop + rename）
+    # 老结构从**当前模型**推导（去掉这几轮新增的列），
+    # 手写列清单的话每加一列这个测试就会失效
+    added_after_1_7 = {"dosage_form", "max_dose_per_single", "max_duration_days"}
     old_columns = [
-        "id", "generic_name", "spec", "version", "contraindication_text",
-        "allergen_keywords", "interaction_text", "dosage_text", "max_dose_per_day",
-        "dose_unit", "indication_text", "indication_elements", "boxed_warning",
-        "effective_from", "effective_to", "source_ref",
+        c.name for c in DrugLabel.__table__.columns
+        if c.name not in added_after_1_7
     ]
     engine = create_engine(url)
     with engine.begin() as conn:

@@ -45,6 +45,7 @@ NEW_COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
     "drug_label": [
         ("dosage_form", "VARCHAR(64)", False),
         ("max_dose_per_single", "NUMERIC(12, 4)", True),
+        ("max_duration_days", "INTEGER", True),
     ],
     "price_standard": [
         ("catalog_version", "VARCHAR(32)", True),

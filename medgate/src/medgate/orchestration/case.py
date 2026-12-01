@@ -573,6 +573,25 @@ def run_case(
     conflicts.extend(_detect_data_conflicts(cost, drug))
     clues, dropped = _merge_clues(cost, drug)
 
+    # 已被申诉撤销的线索（FR-APPEAL-04）：标记出来并从"现行线索"里剔除，
+    # 否则界面仍会把它当现行线索展示
+    from .appeal import withdrawn_clues
+
+    if session is not None:
+        revoked = withdrawn_clues(session, case_id)
+    else:
+        with session_scope() as probe:
+            revoked = withdrawn_clues(probe, case_id)
+    if revoked:
+        active: list[dict[str, Any]] = []
+        for clue in clues:
+            ref = f"{clue.get('subject_type')}:{clue.get('subject_ref')}"
+            if ref in revoked:
+                clue = {**clue, "withdrawn": True, "withdrawn_reason": revoked[ref]}
+            else:
+                active.append(clue)
+        clues = active
+
     governance = list(cost.get("governance_backlog") or []) + list(
         drug.get("governance_backlog") or []
     )

@@ -4,6 +4,12 @@
 增量 1.9：DDI 相互作用图谱（药品对判定）
 """
 
+from .clinical_importer import (
+    import_high_alert_drugs,
+    import_hospital_constraints,
+    import_indications,
+    import_severity_policies,
+)
 from .ddi import DdiFinding, evaluate_ddi
 from .importer import (
     import_ddi_libraries,
@@ -32,6 +38,10 @@ __all__ = [
     "import_ddi_rules",
     "import_ddi_scope",
     "import_drug_labels",
+    "import_high_alert_drugs",
+    "import_hospital_constraints",
+    "import_indications",
+    "import_severity_policies",
     "lookup_label",
     "normalize_unit",
     "review_prescriptions",

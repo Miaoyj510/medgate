@@ -68,6 +68,7 @@ class CaseRecord(Base):
     pending_actions_json: Mapped[str | None] = mapped_column(Text)  # 待办与到期（FR-GATE-02/DG-9）
     escalated_at: Mapped[datetime | None] = mapped_column(DateTime)
     degradation_ack: Mapped[str | None] = mapped_column(Text)   # 降级经人工确认
+    version_key_json: Mapped[str | None] = mapped_column(Text)  # 完整版本键（案件回放用）
     created_at: Mapped[datetime] = mapped_column(DateTime)
     updated_at: Mapped[datetime] = mapped_column(DateTime)
 
@@ -131,3 +132,46 @@ class AuditEvent(Base):
     event_type: Mapped[str] = mapped_column(String(48))
     payload_json: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class Notification(Base):
+    """人工侧通知（FR-GATE-02 双向提醒 / DG-9 超时升级）。
+
+    此前"通知另一方"只落一行审计，**没有投递记录**：
+    被驳回的一方不知道自己被挂起，只会继续签。通知必须有投递与已读时间，
+    否则"双向提醒"只是说说而已。
+    """
+
+    __tablename__ = "notification"
+    __table_args__ = (Index("ix_notification_case", "case_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    case_id: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(32))     # rejected / pending / overdue / escalated
+    recipient_role: Mapped[str | None] = mapped_column(String(32))
+    channel: Mapped[str | None] = mapped_column(String(32))
+    payload_json: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class WithdrawnClue(Base):
+    """被申诉撤销的线索（FR-APPEAL-04）。
+
+    「撤销线索」此前只改了案件状态，**那条线索本身还在结果里**——
+    撤销必须真正落到卷宗上，否则界面仍会把它当现行线索展示。
+    """
+
+    __tablename__ = "withdrawn_clue"
+    __table_args__ = (
+        UniqueConstraint("case_id", "clue_id", name="uq_withdrawn_clue"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    case_id: Mapped[str] = mapped_column(String(64))
+    clue_id: Mapped[str] = mapped_column(String(128))
+    appeal_id: Mapped[int | None] = mapped_column(Integer)
+    reason: Mapped[str | None] = mapped_column(Text)
+    withdrawn_by: Mapped[str | None] = mapped_column(String(64))
+    withdrawn_at: Mapped[datetime] = mapped_column(DateTime)

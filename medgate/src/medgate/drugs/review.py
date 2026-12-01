@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal
 from typing import Any
 
@@ -56,6 +57,8 @@ from ..codes import (
     DRUG_BOXED_WARNING,
     DRUG_CONTRAINDICATION,
     DRUG_DOSE,
+    DRUG_HIGH_ALERT,
+    DRUG_HOSPITAL_CONSTRAINT,
     DRUG_INDICATION,
     GROUP_ADVISORY,
     GROUP_CANDIDATE,
@@ -70,12 +73,19 @@ from ..codes import (
     RULE_BOXED_WARNING,
     RULE_CONTRAINDICATION,
     RULE_DOSE,
+    RULE_HIGH_ALERT,
+    RULE_HOSPITAL,
     RULE_INDICATION,
     SUBJECT_PRESCRIPTION,
 )
 from ..elements import ElementIndex, case_elements, load_index, match_elements, split_terms
 from ..models import DrugLabel
 from .ddi import evaluate_ddi
+from .policy import (
+    high_alert_drugs,
+    hospital_constraints,
+    indication_entries,
+)
 from .units import units_comparable
 
 # ---- 判定线状态 ----
@@ -301,6 +311,32 @@ def lookup_label(
     )
 
 
+def _case_icd_codes(
+    session: Session, diagnoses: list[dict[str, Any]], day: date
+) -> set[str]:
+    """病例诊断对应的 ICD 码（按映射表的生效区间过滤）。"""
+    from ..models import DiagnosisMapping
+
+    codes: set[str] = set()
+    for item in diagnoses or []:
+        local_code = str(item.get("local_code") or "").strip()
+        icd_code = str(item.get("icd_code") or "").strip()
+        if icd_code:
+            codes.add(icd_code)
+        if not local_code:
+            continue
+        for row in session.scalars(
+            select(DiagnosisMapping).where(
+                DiagnosisMapping.local_code == local_code
+            )
+        ).all():
+            if row.effective_from <= day and (
+                row.effective_to is None or row.effective_to >= day
+            ) and row.icd_code:
+                codes.add(row.icd_code)
+    return codes
+
+
 def evaluate_prescription(
     session: Session,
     prescription: dict[str, Any],
@@ -460,6 +496,37 @@ def evaluate_prescription(
                 reasons.append(
                     "处方为单次剂量，但说明书未登记单次最大剂量、处方也未给频次，无法换算日总量"
                 )
+        # 疗程维度（FR-DRUG-01：剂量异常含超剂量/频次/疗程）
+        duration_days = prescription.get("duration_days")
+        if duration_days is not None and label.max_duration_days is not None:
+            try:
+                duration_value = int(duration_days)
+            except (TypeError, ValueError):
+                duration_value = None
+            if duration_value is not None and duration_value > label.max_duration_days:
+                states["duration"] = "over"
+                clues.append({
+                    "category": DRUG_DOSE,
+                    "rule_code": RULE_DOSE,
+                    "group": GROUP_VIOLATION,
+                    "subject_type": SUBJECT_PRESCRIPTION,
+                    "subject_ref": rx_ref,
+                    "quote": _quote(
+                        label.dosage_text, ("疗程", "不超过", "日", "周")) or "",
+                    "source_ref": f"drug_label.dosage_and_administration（说明书 {label.version}）",
+                    "version_triple": triple,
+                    "confidence": 0.9,
+                    "undetermined_reason": None,
+                    "detail": {
+                        "name": name,
+                        "generic_name": lookup.generic_name,
+                        "dose_dimension": "duration",
+                        "duration_days": duration_value,
+                        "max_duration_days": label.max_duration_days,
+                        "label_version": label.version,
+                        "field": "dosage_and_administration",
+                    },
+                })
         if compare_value is not None and limit is not None:
             if compare_value > limit:
                 states["dose"] = DOSE_OVER
@@ -502,6 +569,66 @@ def evaluate_prescription(
                 reasons.append("说明书未登记每日最大剂量，剂量未判定")
             else:
                 reasons.append("说明书未登记单次最大剂量，剂量未判定")
+
+    # --- 高警示药品清单（FR-DRUG-04）：命中即强制输出黑框警告全文 ---
+    alerts = high_alert_drugs(session, lookup.generic_name, day)
+    for alert in alerts:
+        if not alert.require_boxed_warning:
+            continue
+        states["high_alert"] = "hit"
+        clues.append({
+            "category": DRUG_HIGH_ALERT,
+            "rule_code": RULE_HIGH_ALERT,
+            "group": GROUP_ADVISORY,
+            "subject_type": SUBJECT_PRESCRIPTION,
+            "subject_ref": rx_ref,
+            # 强制输出**全文**（不是截窗）：高警示提示被截断就失去了意义
+            "quote": label.boxed_warning or (
+                "该品种列入院内高警示药品清单，但说明书未登记黑框警告原文，需人工核对"
+                f"（来源 {alert.source_ref or '未标注'}，版本 {alert.version or '未标注'}）"
+            ),
+            "source_ref": f"high_alert_drug（{alert.source_ref or '院内清单'}，"
+                          f"版本 {alert.version or '未标注'}）",
+            "version_triple": triple,
+            "confidence": 0.85,
+            "undetermined_reason": None,
+            "detail": {
+                "name": name,
+                "generic_name": lookup.generic_name,
+                "has_boxed_warning": bool(label.boxed_warning),
+                "list_source": alert.source_ref,
+                "list_version": alert.version,
+                "field": "boxed_warning",
+            },
+        })
+
+    # --- 院内约束层（FR-DRUG-07）：药事会制度 / 专科路径 / 集采目录 ---
+    for constraint in hospital_constraints(session, lookup.generic_name, day):
+        states.setdefault("hospital_constraint", "hit")
+        clues.append({
+            "category": DRUG_HOSPITAL_CONSTRAINT,
+            "rule_code": RULE_HOSPITAL,
+            "group": GROUP_ADVISORY,
+            "subject_type": SUBJECT_PRESCRIPTION,
+            "subject_ref": rx_ref,
+            "quote": (constraint.content or constraint.title or "")[:300],
+            "source_ref": f"hospital_constraint（{constraint.source_ref or '院内'}，"
+                          f"版本 {constraint.version or '未标注'}）",
+            "version_triple": triple,
+            "confidence": 0.8,
+            "undetermined_reason": None,
+            "detail": {
+                "name": name,
+                "generic_name": lookup.generic_name,
+                "kind": constraint.kind,
+                "title": constraint.title,
+                "content": constraint.content,
+                "source_ref": constraint.source_ref,
+                "version": constraint.version,
+                "region_code": constraint.region_code,
+                "field": "hospital_constraint",
+            },
+        })
 
     # --- 黑框警告：提示，不是违规结论 ---
     if label.boxed_warning:
@@ -575,6 +702,22 @@ def evaluate_prescription(
                     states["indication"] = IND_MATCHED
                 else:
                     states["indication"] = IND_CANDIDATE
+                    # 双向差异说明（FR-DRUG-03）：
+                    # 正向 = 药的适应症要素是否覆盖病例；
+                    # 反向 = 病例的 ICD 码是否登记在本品的适应症字典里。
+                    case_icd = _case_icd_codes(session, diagnoses, day)
+                    catalog_icd: set[str] = set()
+                    catalog_elements: set[str] = set()
+                    for entry in indication_entries(session, lookup.generic_name, day):
+                        catalog_icd |= {
+                            c.strip() for c in (entry.icd_codes or "")
+                            .replace("，", ",").split(",") if c.strip()
+                        }
+                        catalog_elements |= {
+                            e.strip() for e in (entry.indication_elements or "")
+                            .replace("，", ",").split(",") if e.strip()
+                        }
+                    reverse_missing = sorted(case_icd - catalog_icd) if catalog_icd else []
                     clues.append({
                         "category": DRUG_INDICATION,
                         "rule_code": RULE_INDICATION,
@@ -597,6 +740,14 @@ def evaluate_prescription(
                             "required_names": [el.name for el in required],
                             "case_elements": sorted(case.codes),
                             "diagnosis_mapping": list(case.details),
+                            "case_icd_codes": sorted(case_icd),
+                            "drug_indication_icd_codes": sorted(catalog_icd),
+                            # 双向差异：药品侧缺的（病例诊断没被覆盖）与病例侧缺的（诊断未登记进本品字典）
+                            "bidirectional_diff": {
+                                "drug_side_missing": sorted(
+                                    set(case.direct_codes) - {el.code for el in required}),
+                                "case_side_missing": reverse_missing,
+                            },
                             "label_version": label.version,
                             "field": "indications_and_usage",
                         },

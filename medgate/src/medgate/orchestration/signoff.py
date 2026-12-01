@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
 from sqlalchemy import select
@@ -63,6 +63,7 @@ from ..models import (
     GATE_DRUG,
     AuditEvent,
     CaseRecord,
+    Notification,
     SignerRegistry,
     SignoffRecord,
 )
@@ -245,6 +246,7 @@ def open_case(
         # 原始记录要固化：证据包第一层与案件回放都靠它（FR-GATE-04）
         record.raw_json = _dump(raw_case)
     record.coverage_json = _dump(case_result.coverage)
+    record.version_key_json = _dump(case_result.version_key)
     record.audit_ref = case_result.audit_ref
     record.updated_at = _now()
     if not record.status or record.status == CASE_REVIEWING:
@@ -497,6 +499,12 @@ def sign(
 
     if conclusion == SIGNOFF_REJECT:
         record.status = CASE_G1_REJECTED           # 整件挂起（PRD 8.5）
+        # 双向提醒（FR-GATE-02）：另一方要知道自己被挂起了
+        other = ROLE_CLINICAL_PHARMACIST if role == ROLE_COST_REVIEWER else ROLE_COST_REVIEWER
+        _notify_rows(session, case_id, "rejected", other, {
+            "gate": gate, "actor": actor, "reason": reason,
+            "note": "一方驳回即整件挂起，另一方待办失效",
+        })
         _notify(notification_sink, {
             "type": "signoff.rejected", "case_id": case_id, "gate": gate,
             "role": role, "actor": actor, "reason": reason,
@@ -519,10 +527,16 @@ def sign(
             record.status = CASE_G1_DRUG_SIGNED
         else:
             record.status = CASE_G1_PENDING
+        pending = _pending_gates(session, record)
+        if pending:
+            for item in pending:
+                _notify_rows(session, case_id, "pending", item["role"], {
+                    "gate": item["gate"], "actor": actor,
+                    "note": "该闸门待你签核",
+                })
         _notify(notification_sink, {
             "type": "signoff.signed", "case_id": case_id, "gate": gate,
-            "role": role, "actor": actor,
-            "pending": _pending_gates(session, record),
+            "role": role, "actor": actor, "pending": pending,
         })
 
     _sync_pending_actions(session, record)
@@ -905,3 +919,170 @@ def audit_trail(session: Session, case_id: str) -> list[dict[str, Any]]:
             "payload": payload,
         })
     return out
+
+# ---------------------------------------------------------------- 通知（FR-GATE-02）
+
+def _notify_rows(
+    session: Session,
+    case_id: str,
+    kind: str,
+    recipient_role: str | None,
+    payload: dict[str, Any],
+    channel: str = "inbox",
+) -> list[Notification]:
+    """写通知投递记录（可投递、可已读），并落审计事件。"""
+    row = Notification(
+        case_id=case_id, kind=kind, recipient_role=recipient_role,
+        channel=channel, payload_json=_dump(payload), created_at=_now(),
+    )
+    session.add(row)
+    session.flush()
+    _audit(session, case_id, "notification.created", {
+        "kind": kind, "recipient_role": recipient_role, **payload,
+    })
+    return [row]
+
+
+def dispatch_notifications(
+    session: Session,
+    sink: NotificationSink | None = None,
+) -> dict[str, Any]:
+    """把未投递的通知交给通知通道（FR-GATE-02 双向提醒）。
+
+    没有挂 sink 时**不算投递成功**——只记在库里等人看，
+    与"已提醒"不是一回事。
+    """
+    rows = session.scalars(
+        select(Notification).where(Notification.delivered_at.is_(None))
+        .order_by(Notification.id)
+    ).all()
+    delivered = 0
+    for row in rows:
+        payload = {
+            "case_id": row.case_id, "kind": row.kind,
+            "recipient_role": row.recipient_role, "channel": row.channel,
+        }
+        if sink is not None:
+            sink(payload)
+            row.delivered_at = _now()
+            delivered += 1
+    session.flush()
+    return {"pending": len(rows), "delivered": delivered,
+            "note": "未挂通知通道时只入库不投递" if sink is None else ""}
+
+
+def notifications_for(session: Session, case_id: str) -> list[dict[str, Any]]:
+    rows = session.scalars(
+        select(Notification).where(Notification.case_id == case_id)
+        .order_by(Notification.id)
+    ).all()
+    return [
+        {"id": r.id, "kind": r.kind, "recipient_role": r.recipient_role,
+         "channel": r.channel, "created_at": r.created_at.isoformat(),
+         "delivered_at": r.delivered_at.isoformat() if r.delivered_at else None,
+         "read_at": r.read_at.isoformat() if r.read_at else None}
+        for r in rows
+    ]
+
+
+# ---------------------------------------------------------------- 超时升级（DG-9 / FR-GATE-05）
+
+def scan_overdue_signoffs(
+    session: Session,
+    *,
+    now: datetime | None = None,
+    grace_hours: int = 24,
+) -> dict[str, Any]:
+    """扫描超时未签的案件并升级（DG-9 / FR-GATE-05）。
+
+    **升级但不放行**：状态保持待处理，只是升级给上级并通知。
+    """
+    now = now or _now()
+    deadline = now - timedelta(hours=grace_hours)
+    overdue: list[dict[str, Any]] = []
+    for case in session.scalars(select(CaseRecord).order_by(CaseRecord.id)).all():
+        if case.status not in (CASE_G1_PENDING, CASE_G1_COST_SIGNED, CASE_G1_DRUG_SIGNED):
+            continue
+        pending = _pending_gates(session, case)
+        if not pending:
+            continue
+        actions = json.loads(case.pending_actions_json or "[]")
+        stale = [a for a in actions
+                 if a.get("due_at") and a["due_at"] < deadline.isoformat()]
+        if not stale:
+            continue
+        overdue.append({
+            "case_id": case.case_id, "status": case.status,
+            "pending": pending, "overdue_actions": stale,
+        })
+        if case.escalated_at is None:
+            case.escalated_at = now
+            _audit(session, case.case_id, "human.gate.escalated", {
+                "reason": f"签核超时超过 {grace_hours} 小时（DG-9）",
+                "pending": pending, "note": "升级但不放行",
+            })
+            _notify_rows(session, case.case_id, "overdue", "上级",
+                         {"pending": pending, "grace_hours": grace_hours})
+    session.flush()
+    return {"overdue_count": len(overdue), "overdue": overdue,
+            "note": "升级不放行（DG-9）"}
+
+
+# ---------------------------------------------------------------- 案件回放（FR-GATE-04）
+
+def replay_case(
+    session: Session,
+    case_id: str,
+    *,
+    at: datetime | None = None,
+) -> dict[str, Any]:
+    """按任意时点重建当时的规则版本、目录版本与签核轨迹（FR-GATE-04）。
+
+    依据以快照固化，**不在回放时用最新版重算**（HB-10）。
+    """
+    from ..models import SignoffRecord as _Signoff
+    from ..rules import production_rules
+
+    record = session.scalars(
+        select(CaseRecord).where(CaseRecord.case_id == case_id)
+    ).first()
+    if record is None:
+        return {"found": False, "reason": f"案件 {case_id} 不存在"}
+    version_key = _load_json(record.version_key_json) or {}
+    signoffs = session.scalars(
+        select(_Signoff).where(_Signoff.case_id == case_id)
+        .order_by(_Signoff.id)
+    ).all()
+    if at is not None:
+        signoffs = [s for s in signoffs if s.created_at <= at]
+    trail = audit_trail(session, case_id)
+    if at is not None:
+        trail = [e for e in trail if e["at"] <= at.isoformat()]
+    day = version_key.get("service_date")
+    rules = production_rules(session, date.fromisoformat(day)) if day else {}
+    return {
+        "found": True,
+        "case_id": case_id,
+        "at": at.isoformat() if at else None,
+        "version_key": version_key,
+        "version_triple": record.version_triple,
+        "round": record.round,
+        "status": record.status,
+        "rule_releases": sorted(rules),
+        "signoffs": [
+            {"gate": s.gate, "role": s.role, "actor": s.actor,
+             "conclusion": s.conclusion, "at": s.created_at.isoformat()}
+            for s in signoffs
+        ],
+        "audit_trail": trail,
+        "note": "依据以快照固化，回放不使用最新版重算（HB-10）",
+    }
+
+
+def _load_json(text: str | None) -> Any:
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None

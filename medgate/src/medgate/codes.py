@@ -37,6 +37,8 @@ DRUG_INTERACTION = "药物相互作用"   # 增量 1.9 启用
 DRUG_DOSE = "剂量异常"
 DRUG_INDICATION = "适应症候选越界"
 DRUG_BOXED_WARNING = "说明书提示"   # 提示类，不是违规
+DRUG_HIGH_ALERT = "高警示药品"        # 院内高警示清单命中（FR-DRUG-04）
+DRUG_HOSPITAL_CONSTRAINT = "院内约束"  # 药事会制度 / 专科路径 / 集采（FR-DRUG-07）
 
 # ================= 规则编号（占位；1.13 接两库台账后改为台账里的正式编号）=====
 RULE_CATALOG = "COST-CATALOG-001"
@@ -51,6 +53,8 @@ RULE_DOSE = "DRUG-DOSE-003"
 RULE_INTERACTION = "DRUG-DDI-002"
 RULE_INDICATION = "DRUG-IND-004"
 RULE_BOXED_WARNING = "DRUG-BOXED-006"
+RULE_HIGH_ALERT = "DRUG-HIGHALERT-008"
+RULE_HOSPITAL = "DRUG-HOSPITAL-009"
 
 # ================= 治理待办类别（不是线索，只进 governance_backlog）=====
 # R5-Q1：「说明书缺失」是机构的数据缺口，不是处方本身有问题。
@@ -92,6 +96,8 @@ CATEGORY_GROUP: dict[str, str] = {
     DRUG_DOSE: GROUP_VIOLATION,
     DRUG_INDICATION: GROUP_CANDIDATE,
     DRUG_BOXED_WARNING: GROUP_ADVISORY,
+    DRUG_HIGH_ALERT: GROUP_ADVISORY,
+    DRUG_HOSPITAL_CONSTRAINT: GROUP_ADVISORY,
 }
 
 # ================= 编排层受控枚举（R6-S9）=================

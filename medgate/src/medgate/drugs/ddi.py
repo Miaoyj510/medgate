@@ -202,13 +202,25 @@ def _most_severe(per_library: dict[str, DdiRule],
 
 
 def _emit_finding(pair, rule, by_library, per_library, conflict_note, triple,
-                  resolved_drugs, clues, findings, pair_status, meta) -> None:
+                  resolved_drugs, clues, findings, pair_status, meta,
+                  session=None, day=None) -> None:
     """产出一条 DDI 线索（含依据库与分级留痕）。
 
     注意：计数器由**调用方**累加——int 传进函数里自增不会影响外层。
     """,
     """产出一条 DDI 线索（含依据库与分级留痕）。"""
-    group, confidence = SEVERITY_PROFILE.get(rule.severity, (GROUP_ADVISORY, 0.6))
+    # 严重程度 → 处置分组与优先级由**院内策略数据**决定（FR-DRUG-05），
+    # 表里没有才回落到代码默认，不阻断判定。
+    from .policy import severity_decision
+
+    if session is not None and day is not None:
+        decision = severity_decision(session, rule.severity, day)
+    else:
+        group_default, confidence_default = SEVERITY_PROFILE.get(
+            rule.severity, (GROUP_ADVISORY, 0.6))
+        decision = None
+        group, confidence = group_default, confidence_default
+    group, confidence = decision.group, decision.confidence
     meta_version = rule.library_version
     finding = DdiFinding(
         drug_a=pair[0], drug_b=pair[1], severity=rule.severity,
@@ -237,6 +249,7 @@ def _emit_finding(pair, rule, by_library, per_library, conflict_note, triple,
         "effective_to": rule.effective_to.isoformat(),
         "field": "ddi_rule.mechanism",
         "granularity": "按通用名匹配，未区分剂型（R6-Q1）",
+        "severity_policy": decision.to_dict() if decision is not None else None,
         "rx_refs": [rx for rx, name in resolved_drugs
                     if name in (pair[0], pair[1])],
     }
@@ -395,6 +408,7 @@ def evaluate_ddi(
                 _emit_finding(
                     pair, rule, by_library, per_library, conflict_note, triple,
                     resolved_drugs, clues, findings, pair_status, meta,
+                    session=session, day=day,
                 )
                 pairs_checked += 1
                 continue

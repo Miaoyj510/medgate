@@ -45,6 +45,7 @@ LABEL_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "max_dose_per_day": ("每日最大剂量", "日最大剂量", "每日最大用量"),
     "dose_unit": ("剂量单位", "单位"),
     "max_dose_per_single": ("单次最大剂量", "一次最大剂量"),
+    "max_duration_days": ("最长疗程天数", "疗程上限天数", "最长疗程"),
     "indication_text": ("适应症", "适应症信息", "适应症说明"),
     "indication_elements": ("适应症要素", "适应症要素名称"),
     "boxed_warning": ("黑框警告", "警示语", "黑框"),
@@ -121,6 +122,8 @@ def import_drug_labels(path: str | Path, session: Session) -> ImportReport:
         max_single = (
             _parse_money(row.get("max_dose_per_single")) if row.get("max_dose_per_single") else None
         )
+        duration_raw = row.get("max_duration_days") or ""
+        max_duration = int(duration_raw) if str(duration_raw).isdigit() else None
         raw_unit = row.get("dose_unit") or ""
         unit = normalize_unit(raw_unit) if raw_unit else None
 
@@ -199,6 +202,7 @@ def import_drug_labels(path: str | Path, session: Session) -> ImportReport:
             "max_dose_per_day": max_dose,
             "dose_unit": unit,
             "max_dose_per_single": max_single,
+            "max_duration_days": max_duration,
             "indication_text": row.get("indication_text") or None,
             "indication_elements": row.get("indication_elements") or None,
             "boxed_warning": row.get("boxed_warning") or None,

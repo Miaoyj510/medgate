@@ -45,8 +45,10 @@ from .case import (
     GATE_DRUG,
     AuditEvent,
     CaseRecord,
+    Notification,
     SignerRegistry,
     SignoffRecord,
+    WithdrawnClue,
 )
 from .rule import (
     CANDIDATE_BOUND,
@@ -70,6 +72,12 @@ from .rule import (
     RuleConfirmation,
     RuleHit,
     RuleRelease,
+)
+from .clinical import (
+    HighAlertDrug,
+    HospitalConstraint,
+    IndicationCatalog,
+    SeverityPolicy,
 )
 from .ddi import (
     SEVERITIES,
@@ -162,8 +170,10 @@ __all__ = [
     "GATE_DRUG",
     "AuditEvent",
     "CaseRecord",
+    "Notification",
     "SignerRegistry",
     "SignoffRecord",
+    "WithdrawnClue",
     "MAPPING_CONSUMABLE",
     "MAPPING_DIAGNOSIS",
     "MAPPING_DRUG",
@@ -178,6 +188,10 @@ __all__ = [
     "ServiceItemMapping",
     "CODE_SYSTEMS",
     "CodeDiff",
+    "HighAlertDrug",
+    "HospitalConstraint",
+    "IndicationCatalog",
+    "SeverityPolicy",
     "CodeMapping",
     "MAX_LENGTHS",
     "CatalogAlias",

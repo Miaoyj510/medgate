@@ -40,6 +40,10 @@ SEED_CHAIN: list[tuple[str, str]] = [
     ("rule_codes", "rule_codes_sample.csv"),
     ("signers", "signers_sample.csv"),
     ("price_item_mappings", "price_item_mappings_sample.csv"),
+    ("indications", "indication_catalog_sample.csv"),
+    ("high_alert", "high_alert_drugs_sample.csv"),
+    ("severity_policies", "severity_policy_sample.csv"),
+    ("hospital_constraints", "hospital_constraints_sample.csv"),
 ]
 
 
@@ -133,6 +137,12 @@ def load_seed_data() -> list[str]:
         import_ddi_scope,
         import_drug_labels,
     )
+    from .drugs.clinical_importer import (
+        import_high_alert_drugs,
+        import_hospital_constraints,
+        import_indications,
+        import_severity_policies,
+    )
     from .orchestration.signoff import import_signers
     from .rules import import_rule_batches, import_rule_candidates, import_rule_codes
 
@@ -152,6 +162,10 @@ def load_seed_data() -> list[str]:
         "rule_codes": import_rule_codes,
         "signers": import_signers,
         "price_item_mappings": import_price_item_mappings,
+        "indications": import_indications,
+        "high_alert": import_high_alert_drugs,
+        "severity_policies": import_severity_policies,
+        "hospital_constraints": import_hospital_constraints,
     }
     root = seed_dir()
     if not root.is_dir():
