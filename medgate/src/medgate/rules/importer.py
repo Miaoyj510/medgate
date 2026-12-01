@@ -18,7 +18,13 @@ from sqlalchemy.orm import Session
 
 from ..catalog.importer import ImportReport, RowIssue, read_rows
 from ..models import RuleBatch, RuleCandidate
-from .pipeline import classify_and_bind, formalize
+from .pipeline import (
+    classify_and_bind,
+    formalize,
+    generate_samples,
+    parse_conditions,
+    selfcheck_samples,
+)
 
 BATCH_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "batch_no": ("批次号", "批次编号", "batch_no"),
@@ -191,16 +197,26 @@ def import_rule_candidates(path: str | Path, session: Session) -> ImportReport:
         # S5 条件形式化 + S3~S6 分类 / 边界 / 绑定
         variable = row.get("variable") or ""
         op = row.get("op") or ""
-        dsl = formalize(candidate, variable=variable, op=op, raw_value=row.get("value"))
+        dsl, reason = parse_conditions(variable=variable, op=op, raw_value=row.get("value"))
         if dsl is None:
+            report.undetermined += 1
             report.issues.append(RowIssue(idx, "warning", "算子",
-                                          f"算子「{op}」不可判定，该规则不可形式化", raw_row))
+                                          f"不可形式化：{reason}", raw_row))
+        else:
+            formalize(candidate, variable=variable, op=op, raw_value=row.get("value"))
         result = classify_and_bind(candidate)
         if result["needs_human"]:
             report.issues.append(RowIssue(
                 idx, "warning", "人工复核",
                 f"分类={result['classification']}、边界项={result['boundary_flag']}、"
                 f"绑定={'成功' if result['binding']['bound'] else '失败'}，必审", raw_row))
+        # S7 样例生成与抽检（R8-B5：此前 generate_samples 全仓无调用点，
+        # "样例生成"这一步只存在于文档里）
+        samples = generate_samples(candidate)
+        report.sampled += len(samples)
+        for problem in selfcheck_samples(candidate):
+            report.issues.append(RowIssue(idx, "warning", "样例自检",
+                                          problem["issue"], raw_row))
 
     session.flush()
     return report

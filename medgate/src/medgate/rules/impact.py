@@ -9,13 +9,21 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import CatalogEntry, CaseRecord, RuleCandidate
+from ..models import (
+    CASE_ARCHIVED,
+    CASE_G1_BOTH_SIGNED,
+    CASE_G1_REJECTED,
+    CatalogEntry,
+    CaseRecord,
+    RuleCandidate,
+)
 
 
 @dataclass(frozen=True)
@@ -74,68 +82,107 @@ def diff_catalog_versions(
     )
 
 
+def _load_json(text: str | None) -> Any:
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def _entry_identifiers(session: Session, names: set[str]) -> dict[str, set[str]]:
+    """通用名 → 该药品在数据里的全部标识（通用名、院内码、医保码）。
+
+    目录 diff 的粒度是「通用名 / 剂型 / 规格」，而候选规则锚定的是
+    **编码**（`code_anchors` 存 XY0002 这类院内码）。不在这里把两边
+    对齐，"受影响规则" 这个维度就永远是空的（R8-B7）。
+    """
+    from ..models import CodeMappingLink
+
+    out: dict[str, set[str]] = {name: {name} for name in names if name}
+    if not names:
+        return out
+    rows = session.scalars(
+        select(CodeMappingLink).where(CodeMappingLink.local_name.in_(sorted(names)))
+    ).all()
+    for row in rows:
+        bucket = out.setdefault(row.local_name, {row.local_name})
+        if row.local_code:
+            bucket.add(row.local_code)
+        if row.code:
+            bucket.add(row.code)
+    return out
+
+
 def impact_analysis(
     session: Session, from_version: str, to_version: str
 ) -> dict[str, Any]:
     """影响面分析：受影响规则、在途案件、科室、药品目录、已签核历史件。"""
     diff = diff_catalog_versions(session, from_version, to_version)
     touched = set(diff.added) | set(diff.removed) | set(diff.changed)
+    touched_names = {item.split("/")[0] for item in touched if item}
+    identifiers = _entry_identifiers(session, touched_names)
+    all_tokens = {token for tokens in identifiers.values() for token in tokens}
 
-    # 受影响规则：规则族或编码锚点指向被触及的条目
+    # 受影响规则：规则的编码锚点或规则名命中被触及药品的任一标识
     affected_rules: list[dict[str, Any]] = []
-    for candidate in session.scalars(select(RuleCandidate)).all():
-        anchors = (candidate.code_anchors or "")
-        family = candidate.rule_family or ""
-        hit = None
-        for item in touched:
-            name = item.split("/")[0]
-            if name and (name in anchors or family and family in item):
-                hit = item
-                break
-        if hit:
-            affected_rules.append({
-                "rule_code": candidate.rule_code,
-                "rule_name": candidate.rule_name,
-                "status": candidate.status,
-                "classification": candidate.classification,
-                "reason": f"触及条目 {hit}",
-            })
+    for candidate in session.scalars(
+        select(RuleCandidate).order_by(RuleCandidate.id)
+    ).all():
+        anchors = {
+            a.strip() for a in str(candidate.code_anchors or "").replace("，", ";").split(";")
+            if a.strip()
+        }
+        hit_tokens = sorted(anchors & all_tokens)
+        hit_names = sorted({name for name in touched_names if name in (candidate.rule_name or "")})
+        if not hit_tokens and not hit_names:
+            continue
+        affected_rules.append({
+            "rule_code": candidate.rule_code,
+            "rule_name": candidate.rule_name,
+            "status": candidate.status,
+            "classification": candidate.classification,
+            "matched_by": hit_tokens or hit_names,
+            "reason": "规则锚定的编码/名称指向本次版本差异触及的目录条目",
+        })
 
-    # 在途案件 / 科室 / 已签核历史件
+    affected_names = touched_names
+
+    # 在途案件 / 科室 / 已签核历史件：只统计**受影响**的案件
     in_flight: list[dict[str, Any]] = []
     departments: dict[str, int] = {}
     signed_history: list[dict[str, Any]] = []
-    for record in session.scalars(select(CaseRecord)).all():
-        touched_by_case = False
-        raw = {}
-        try:
-            import json
-            raw = json.loads(record.raw_json or "{}")
-        except (json.JSONDecodeError, ValueError):
-            raw = {}
-        for line in raw.get("lines", []):
-            for item in touched:
-                if item.startswith(f"{line.get('name')}/"):
-                    touched_by_case = True
-                    break
-            if touched_by_case:
-                break
+    for record in session.scalars(
+        select(CaseRecord).order_by(CaseRecord.id)
+    ).all():
+        raw = _load_json(record.raw_json) or {}
+        touched_by_case = any(
+            str(line.get("name") or "") in affected_names
+            for line in raw.get("lines", [])
+        ) or any(
+            str(rx.get("name") or "") in affected_names
+            for rx in raw.get("prescriptions", [])
+        )
+        if not touched_by_case:
+            continue
         department = raw.get("department") or "未标注"
         departments[department] = departments.get(department, 0) + 1
-        if touched_by_case:
-            entry = {
-                "case_id": record.case_id,
-                "status": record.status,
-                "catalog_version": record.catalog_version,
-                "department": department,
-            }
-            if record.status in ("G1_BOTH_SIGNED", "ARCHIVED", "G1_REJECTED"):
-                signed_history.append(entry)
-            else:
-                in_flight.append(entry)
+        entry = {
+            "case_id": record.case_id,
+            "status": record.status,
+            "round": record.round,
+            "catalog_version": record.catalog_version,
+            "department": department,
+        }
+        if record.status in (CASE_G1_BOTH_SIGNED, CASE_ARCHIVED, CASE_G1_REJECTED):
+            signed_history.append(entry)
+        else:
+            in_flight.append(entry)
 
     return {
         "diff": diff.to_dict(),
+        "affected_entries": sorted(touched),
         "affected_rules": affected_rules,
         "affected_rule_count": len(affected_rules),
         "in_flight_cases": in_flight,
@@ -143,4 +190,7 @@ def impact_analysis(
         "departments": departments,
         "signed_history": signed_history,
         "signed_history_count": len(signed_history),
+        "note": "科室与案件只统计受影响件，未受影响件不计入（R8-B7）",
     }
+
+

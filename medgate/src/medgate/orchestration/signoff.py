@@ -124,6 +124,11 @@ def _audit(session: Session, case_id: str, event_type: str, payload: dict[str, A
     return event
 
 
+def actor_roles(session: Session, actor: str) -> list[str]:
+    """对外：某账户在服务端资格表里登记的角色（接口层据此构造身份）。"""
+    return _actor_roles(session, actor)
+
+
 def _actor_roles(session: Session, actor: str) -> list[str]:
     """签核人在资格表里登记的角色。"""
     rows = session.scalars(
@@ -242,6 +247,26 @@ def reopen_case(
         return {"ok": False, "reason": f"案件 {case_id} 不存在"}
     if not reason:
         return {"ok": False, "reason": "重提必须写明原因"}
+    # 已归档是终态（PRD 8.5：唯一后继是 APPEALED）；已齐双岗的件应走归档而不是重开
+    if record.status in (CASE_ARCHIVED, CASE_ARCHIVING):
+        _audit(session, case_id, "case.reopen.denied", {
+            "actor": actor, "status": record.status, "reason": reason,
+            "hard_block": "STATE",
+        })
+        session.flush()
+        return {"ok": False,
+                "reason": f"案件状态 {record.status} 是终态，不得重开；"
+                          "如需变更结论请走申诉回环（APPEALED）",
+                "hard_block": "STATE"}
+    if record.status == CASE_G1_BOTH_SIGNED:
+        _audit(session, case_id, "case.reopen.denied", {
+            "actor": actor, "status": record.status, "reason": reason,
+            "hard_block": "STATE",
+        })
+        session.flush()
+        return {"ok": False,
+                "reason": "双岗已齐备，应走归档；确需作废请驳回后再重提",
+                "hard_block": "STATE"}
     old_round = record.round
     record.round = old_round + 1
     record.status = CASE_G1_PENDING
@@ -383,6 +408,7 @@ def sign(
         row.gate for row in current
         if row.actor == actor and row.gate != gate
         and row.gate in (GATE_COST, GATE_DRUG) and gate in (GATE_COST, GATE_DRUG)
+        and row.conclusion != "waived"     # 免除声明不是"签了另一岗"
     })
     if other_gates:
         _audit(session, case_id, "human.gate.denied", {
@@ -563,6 +589,91 @@ def case_status(session: Session, case_id: str) -> dict[str, Any]:
     }
 
 
+def waive_gate(
+    session: Session,
+    case_id: str,
+    *,
+    gate: str,
+    actor: str,
+    role: str,
+    reason: str,
+) -> dict[str, Any]:
+    """显式声明"该侧本轮没有可判定内容"，从而免除该岗签核（R8-Q1 决策）。
+
+    归档默认要求两岗都签（这是对第 7 轮 R7-B1 的正确修复），
+    但**纯费用件**确实没有任何用药判定内容，让药师陪签一张空单没有业务含义。
+    因此给一个**显式、留痕、有人负责**的出口，而不是把归档门重新放宽：
+
+      · 只能由**被免除那一岗之外的另一方**或规则维护岗声明；
+      · 必须写理由；
+      · 声明写进签核流（`gate=<该侧>, conclusion=waived`），回放时看得见；
+      · 带降级标记（该侧闸门执行失败）**不允许**用本函数免除——
+        "没跑成"不等于"没内容"，那种情形必须走降级确认。
+    """
+    record = session.scalars(
+        select(CaseRecord).where(CaseRecord.case_id == case_id)
+    ).first()
+    if record is None:
+        return {"ok": False, "reason": f"案件 {case_id} 不存在"}
+    if gate not in (GATE_COST, GATE_DRUG):
+        return {"ok": False, "reason": "只能免除 cost / drug 两岗之一"}
+    if not reason or not actor or not role:
+        return {"ok": False, "reason": "声明免除必须写明声明人、角色与理由"}
+
+    handoff = _handoff_of(record)
+    degraded_scopes = {
+        f.get("scope") for f in (handoff.get("degradation_flags") or [])
+    }
+    if (gate == GATE_COST and "cost_gate" in degraded_scopes) or (
+        gate == GATE_DRUG and "drug_gate" in degraded_scopes
+    ):
+        return {"ok": False,
+                "reason": "该侧闸门执行失败属于降级，不是"
+                          "没有判定内容；请用 acknowledge_degradation() 确认降级",
+                "hard_block": "DG"}
+    if record.status in _SIGN_FORBIDDEN_STATES:
+        return {"ok": False, "reason": _SIGN_FORBIDDEN_STATES[record.status],
+                "hard_block": "STATE"}
+
+    snapshot = _clue_snapshot(record)
+    # 只有"该侧确实一条线索都没有"才允许免除
+    side_types = {"cost": ("fee_line",), "drug": ("prescription", "drug_pair")}[gate]
+    side_clues = [
+        ref for ref in (snapshot.get("evidence_refs") or [])
+        if ref.get("subject_type") in side_types
+    ]
+    if side_clues:
+        return {"ok": False,
+                "reason": f"该侧存在 {len(side_clues)} 条线索，不是无判定项，不得免除签核",
+                "hard_block": "HB-6"}
+
+    session.add(SignoffRecord(
+        case_id=case_id, round=record.round or 1, gate=gate, role=role, actor=actor,
+        conclusion="waived", reason=reason,
+        clue_snapshot=_dump(snapshot), version_triple=record.version_triple,
+        created_at=_now(),
+    ))
+    record.updated_at = _now()
+    _audit(session, case_id, "human.gate.waived", {
+        "gate": gate, "role": role, "actor": actor, "reason": reason,
+        "round": record.round,
+    })
+    signed_gates = {
+        row.gate for row in session.scalars(
+            select(SignoffRecord).where(
+                SignoffRecord.case_id == case_id,
+                SignoffRecord.round == (record.round or 1),
+            )
+        ).all()
+    } | {gate}
+    if GATE_COST in signed_gates and GATE_DRUG in signed_gates:
+        record.status = CASE_G1_BOTH_SIGNED
+    session.flush()
+    _sync_pending_actions(session, record)
+    session.flush()
+    return {"ok": True, "status": record.status, "gate": gate}
+
+
 def can_archive(session: Session, case_id: str) -> dict[str, Any]:
     """归档前校验（HB-6 + HB-11 + FR-GATE-06）。
 
@@ -656,6 +767,64 @@ def acknowledge_degradation(
     })
     session.flush()
     return {"ok": True}
+
+
+def archive_case(
+    session: Session,
+    case_id: str,
+    *,
+    actor: str,
+    evidence_pack_ready: bool = True,
+) -> dict[str, Any]:
+    """归档（PRD 8.5：`ARCHIVING` 的唯一合法前驱是 `G1_BOTH_SIGNED`）。
+
+    此前 `ARCHIVING` / `ARCHIVED` 两个状态**没有任何写入路径**，
+    归档动作只存在于"能不能归档"的判定里（第 8 轮 R8-B8 的根因之一）。
+    """
+    record = session.scalars(
+        select(CaseRecord).where(CaseRecord.case_id == case_id)
+    ).first()
+    if record is None:
+        return {"ok": False, "reason": f"案件 {case_id} 不存在"}
+    if record.status != CASE_G1_BOTH_SIGNED:
+        _audit(session, case_id, "case.archive.denied", {
+            "actor": actor, "status": record.status, "hard_block": "HB-6",
+        })
+        session.flush()
+        return {"ok": False,
+                "reason": f"当前状态 {record.status}，双岗未齐不得进入归档（HB-6）",
+                "hard_block": "HB-6"}
+    record.status = CASE_ARCHIVING
+    record.updated_at = _now()
+    gate = can_archive(session, case_id)
+    if not gate["allowed"]:
+        # G3 校验失败 → 退回 REVIEWING，不带着缺项归档（PRD 8.5 禁止迁移 4）
+        record.status = CASE_G1_PENDING
+        session.flush()
+        _audit(session, case_id, "case.archive.denied", {
+            "actor": actor, "reason": gate["reason"], "hard_block": gate["hard_block"],
+            "back_to": record.status,
+        })
+        session.flush()
+        return {"ok": False, "reason": gate["reason"], "hard_block": gate["hard_block"]}
+    if not evidence_pack_ready:
+        record.status = CASE_G1_PENDING
+        session.flush()
+        _audit(session, case_id, "case.archive.denied", {
+            "actor": actor, "reason": "证据包不齐", "hard_block": "HB-7",
+        })
+        session.flush()
+        return {"ok": False, "reason": "证据包不齐，退回补全（HB-7）",
+                "hard_block": "HB-7"}
+    record.status = CASE_ARCHIVED
+    record.updated_at = _now()
+    session.flush()
+    _audit(session, case_id, "case.archived", {
+        "actor": actor, "audit_ref": record.audit_ref,
+        "version_triple": record.version_triple, "round": record.round,
+    })
+    session.flush()
+    return {"ok": True, "status": record.status}
 
 
 def escalate(

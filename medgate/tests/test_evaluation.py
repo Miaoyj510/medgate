@@ -186,7 +186,9 @@ def test_shadow_flags_unsupported_clues(session):
     case = _case()
     shadow = run_shadow(session, case)
     assert shadow["unsupported_clues"]
-    assert "规则台账与实现脱节" in shadow["unsupported_clues"][0]["detail"]
+    # 注册表为空时必须说出来，而不是静默"没有异常"
+    assert shadow["registry_loaded"] is False
+    assert "注册表未导入" in shadow["unsupported_clues"][0]["detail"]
 
 
 def test_dataset_can_be_frozen_and_reloaded(session, tmpfile):

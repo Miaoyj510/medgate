@@ -25,6 +25,9 @@ from .synth import EvalSample
 # 依据可定位（PRD HB-4：quote / source_ref / version_triple 缺一即不可定位）
 _REQUIRED_EVIDENCE = ("quote", "source_ref", "version_triple")
 
+# PRD 12.2/12.3 的阈值型目标（自建口径 [D]）
+CLASSIFICATION_ACCURACY_TARGET = 0.92
+
 
 @dataclass
 class SampleOutcome:
@@ -171,6 +174,45 @@ def run_offline_evaluation(
     if version_wrong:
         hard_failures.append(f"版本错用 {len(version_wrong)} 例")
 
+    # 阈值型硬指标（R8-B2）：PRD 12.2/12.3 的四项目标此前**一处都没进 passed 判定**，
+    # 于是分类准确率 0.6667 也照样输出"通过"。一个永远通过的质量层比没有更危险。
+    version_ok_rate = (len(outcomes) - len(version_wrong)) / len(outcomes) if outcomes else None
+    evidence_ok_rate = (len(outcomes) - len(evidence_bad)) / len(outcomes) if outcomes else None
+    accuracy = matched_total / actual_total if actual_total else None
+    threshold_checks: list[dict[str, Any]] = [
+        {
+            "name": "线索分类准确率",
+            "target": f"≥ {CLASSIFICATION_ACCURACY_TARGET:.0%}",
+            "actual": None if accuracy is None else round(accuracy, 4),
+            "waived": accuracy is None,
+            "note": "无命中线索时不可计算，记为未覆盖而不是通过",
+        },
+        {
+            "name": "依据完备率（可定位）",
+            "target": "= 100%",
+            "actual": None if evidence_ok_rate is None else round(evidence_ok_rate, 4),
+            "waived": evidence_ok_rate is None,
+            "note": "缺 quote / source_ref / version_triple 即不可定位",
+        },
+        {
+            "name": "版本正确率",
+            "target": "= 100%",
+            "actual": None if version_ok_rate is None else round(version_ok_rate, 4),
+            "waived": version_ok_rate is None,
+            "note": "线索版本三元组必须与案件解析出的目录版本一致",
+        },
+    ]
+    for check in threshold_checks:
+        if check["waived"]:
+            continue
+        value = check["actual"]
+        if check["name"] == "线索分类准确率":
+            if value < CLASSIFICATION_ACCURACY_TARGET:
+                hard_failures.append(
+                    f"线索分类准确率 {value:.2%} 低于目标 {CLASSIFICATION_ACCURACY_TARGET:.0%}")
+        elif value < 1.0:
+            hard_failures.append(f"{check['name']} {value:.2%}，未达 100%")
+
     by_layer: dict[str, dict[str, int]] = {}
     for outcome in outcomes:
         item = by_layer.setdefault(outcome.layer, {"samples": 0, "passed": 0})
@@ -200,8 +242,10 @@ def run_offline_evaluation(
                 matched_total / actual_total, 4) if actual_total else None,
             "missed_samples": len(missed),
             "false_positive_samples": len(false_positive),
-            "evidence_locatable_rate": round(
-                (len(outcomes) - len(evidence_bad)) / len(outcomes), 4) if outcomes else None,
+            "evidence_locatable_rate": None if evidence_ok_rate is None
+            else round(evidence_ok_rate, 4),
+            "version_correct_rate": None if version_ok_rate is None
+            else round(version_ok_rate, 4),
         },
         "case_level": {
             "blocked_mismatch": len(blocked_wrong),
@@ -213,6 +257,7 @@ def run_offline_evaluation(
             "cross_gate_recall": len(cross_gate),
             "version_misuse": len(version_wrong),
         },
+        "threshold_checks": threshold_checks,
         "passed": not hard_failures,
         "verdict": "不通过" if hard_failures else "通过",
         "hard_failures": hard_failures,

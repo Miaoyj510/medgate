@@ -29,7 +29,6 @@ from medgate.orchestration import run_case
 from medgate.orchestration.signoff import open_case, sign
 from medgate.rules import (
     active_releases,
-    confirm,
     detect_local_conflicts,
     diff_catalog_versions,
     evaluate_dsl,
@@ -76,6 +75,16 @@ def session(monkeypatch):
     finally:
         db.dispose_engine()
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _confirm_all(session, candidate, *, note="核对原文无误"):
+    """按 PRD S8 集齐该分类要求的全部确认角色（R8-B6）。"""
+    from medgate.rules import confirm, required_confirmer_roles
+    results = []
+    for role in required_confirmer_roles(candidate):
+        results.append(confirm(session, candidate, reviewer=f"{role}·王", role=role, note=note))
+    session.flush()
+    return results
 
 
 def _candidate(session, rule_code):
@@ -142,10 +151,21 @@ def test_s8_unconfirmed_candidate_cannot_be_released(session):
     assert "未确认" in result["reason"]
 
 
+def test_s8_single_role_confirmation_is_not_enough(session):
+    """R8-B6：PRD S8 是全量必审，一个角色点头不能把候选变成生产规则。"""
+    from medgate.rules import confirm
+    candidate = _candidate(session, "COST-LIMIT-001")
+    result = confirm(session, candidate, reviewer="李医保", role="医保办审核员", note="我看过了")
+    assert result["ok"] is True
+    assert candidate.status != "confirmed"          # 还差规则维护岗
+    assert result["pending_roles"] == ["规则维护岗"]
+    assert release(session, candidate)["ok"] is False
+
+
 def test_s8_boundary_rule_cannot_be_released(session):
     """边界项即使确认了也不得直接发布，须先拆分到单闸门。"""
     candidate = _candidate(session, "COST-DRUG-001")
-    confirm(session, candidate, reviewer="规则维护岗", note="先拆")
+    _confirm_all(session, candidate, note="先拆")
     result = release(session, candidate, released_by="规则维护岗")
     assert result["ok"] is False
     assert "边界项" in result["reason"]
@@ -154,7 +174,8 @@ def test_s8_boundary_rule_cannot_be_released(session):
 def test_s10_release_and_rollback(session):
     """FR-RULE-04：灰度发布与回滚留痕。"""
     candidate = _candidate(session, "COST-LIMIT-001")
-    confirm(session, candidate, reviewer="规则维护岗", note="核对原文无误")
+    _confirm_all(session, candidate)
+    assert candidate.status == "confirmed"
     result = release(session, candidate, scope_type="family", scope_value="COST-LIMIT",
                      released_by="规则维护岗")
     assert result["ok"] is True
@@ -170,11 +191,38 @@ def test_s10_release_and_rollback(session):
 def test_production_rules_reflect_releases(session):
     """生产规则集 = 已确认已发布且生效的规则。"""
     candidate = _candidate(session, "COST-LIMIT-001")
-    confirm(session, candidate, reviewer="规则维护岗", note="ok")
+    _confirm_all(session, candidate, note="ok")
     release(session, candidate, released_by="规则维护岗")
     rules = production_rules(session)
-    assert "COST-LIMIT-001" in rules
-    assert "COST-SCOPE-002" not in rules
+    # 键含命名空间（R8-B6）：同码的国家条目与地方增补不能互相静默覆盖
+    assert "COST-LIMIT-001::CN" in rules
+    assert rules["COST-LIMIT-001::CN"]["rule_code"] == "COST-LIMIT-001"
+    assert "COST-SCOPE-002::CN" not in rules
+
+
+def test_same_code_different_namespace_does_not_overwrite(session):
+    """R8-B6：同码不同命名空间（国家 / 地方）必须并存，不能静默覆盖。"""
+    national = _candidate(session, "COST-LIMIT-001")
+    # 造一条与国家标准规则**同码**的地方增补
+    from medgate.models import RuleCandidate
+    clone = RuleCandidate(
+        batch_no="BATCH-2026-002", rule_code="COST-LIMIT-001",
+        rule_name="南昌市增补·限价核查（同码）",
+        source_clause_text="南昌统筹区增补支付标准",
+        classification=national.classification, namespace="LOCAL-南昌-2026-002",
+        region_code="南昌", priority=5, status="bound", binding_ok=True,
+        dsl_json=national.dsl_json, binding_json=national.binding_json,
+    )
+    session.add(clone)
+    session.flush()
+    _confirm_all(session, national, note="ok")
+    release(session, national, released_by="规则维护岗")
+    _confirm_all(session, clone, note="ok")
+    result = release(session, clone, released_by="规则维护岗")
+    assert result["ok"] is True, result
+    rules = production_rules(session)
+    assert "COST-LIMIT-001::CN" in rules
+    assert "COST-LIMIT-001::LOCAL-南昌-2026-002" in rules
 
 
 def test_rule05_local_conflict_is_explicit(session):

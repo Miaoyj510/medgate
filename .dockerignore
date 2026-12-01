@@ -1,0 +1,20 @@
+# 构建上下文里**不需要**这些（增量 1.15）
+.git
+.gitignore
+.worktrees
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+medgate/.testtmp
+medgate/data
+review
+reviews
+讲解
+PRD-*.md
+开发进度.md
+README.md
+WORKFLOW.md
+docker-compose.yml
+Dockerfile

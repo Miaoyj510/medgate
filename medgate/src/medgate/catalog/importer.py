@@ -76,6 +76,8 @@ class ImportReport:
     inserted: int = 0
     updated: int = 0
     invalid: int = 0
+    undetermined: int = 0    # 不可形式化 / 不可判定的条数（S5 可判定率的分母用）
+    sampled: int = 0         # S7 生成的样例条数
     by_version: dict[str, int] = field(default_factory=dict)
     issues: list[RowIssue] = field(default_factory=list)
 
@@ -98,6 +100,8 @@ class ImportReport:
             "inserted": self.inserted,
             "updated": self.updated,
             "invalid": self.invalid,
+            "undetermined": self.undetermined,
+            "sampled": self.sampled,
             "by_version": self.by_version,
             "issues": [i.to_dict() for i in self.issues],
         }
@@ -106,7 +110,9 @@ class ImportReport:
         lines = [
             f"来源：{self.source}",
             f"总行数：{self.total_rows}　入库：{self.inserted}　更新：{self.updated}　"
-            f"异常：{self.invalid}",
+            f"异常：{self.invalid}"
+            + (f"　不可判定：{self.undetermined}　样例：{self.sampled}"
+               if self.undetermined or self.sampled else ""),
         ]
         if self.by_version:
             lines.append("按版本：" + "，".join(f"{k}={v}" for k, v in sorted(self.by_version.items())))

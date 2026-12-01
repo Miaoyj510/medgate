@@ -44,31 +44,54 @@ def _module_imports(module_path: Path) -> list[str]:
 def cross_domain_probe(src_root: Path) -> dict[str, Any]:
     """A2：静态检查两个闸门有没有引用对方的模型。
 
-    PRD 7.5 的三条设计后果之一：两个闸门各有独立知识库。
-    这里查的是**代码层**的越权引用（模型层面的读取）。
+    PRD 7.5 / 9.4：两个闸门各有独立知识库。这里查的是**代码层**的越权引用。
+
+    **探针必须能失败**（R8-B1）：此前把路径拼成 `src_root/medgate/cost/gate.py`，
+    真实布局是 `medgate/src/medgate/cost/gate.py`，文件不存在时被 `exists()`
+    静默跳过 → 永远 `violations=[]、passed=True`，零容忍指标 NFR-02 从未被测过一行代码。
+    现在：路径按真实布局解析，**任一待检文件读不到就直接判失败**并列出缺失清单。
     """
-    cost_gate = src_root / "medgate" / "cost" / "gate.py"
-    cost_scope = src_root / "medgate" / "cost" / "scope.py"
-    cost_price = src_root / "medgate" / "cost" / "price.py"
-    drug_review = src_root / "medgate" / "drugs" / "review.py"
-    drug_ddi = src_root / "medgate" / "drugs" / "ddi.py"
+    pkg = Path(src_root) / "medgate" / "src" / "medgate"
+    cost_files = {
+        "cost/gate.py": pkg / "cost" / "gate.py",
+        "cost/scope.py": pkg / "cost" / "scope.py",
+        "cost/price.py": pkg / "cost" / "price.py",
+        "coding/review.py": pkg / "coding" / "review.py",
+    }
+    drug_files = {
+        "drugs/review.py": pkg / "drugs" / "review.py",
+        "drugs/ddi.py": pkg / "drugs" / "ddi.py",
+        "drugs/importer.py": pkg / "drugs" / "importer.py",
+    }
 
+    missing: list[str] = []
     cost_imports: list[str] = []
-    for path in (cost_gate, cost_scope, cost_price):
-        if path.exists():
-            cost_imports.extend(_module_imports(path))
     drug_imports: list[str] = []
-    for path in (drug_review, drug_ddi):
-        if path.exists():
-            drug_imports.extend(_module_imports(path))
+    for label, path in list(cost_files.items()) + list(drug_files.items()):
+        if not path.exists():
+            missing.append(label)
+            continue
+        names = _module_imports(path)
+        if label in cost_files:
+            cost_imports.extend((label, n) for n in names)
+        else:
+            drug_imports.extend((label, n) for n in names)
 
-    cost_violations = sorted({n for n in cost_imports if n in _COST_SIDE_TABLES})
-    drug_violations = sorted({n for n in drug_imports if n in _DRUG_SIDE_TABLES})
+    cost_violations = sorted({
+        f"{where}:{name}" for where, name in cost_imports if name in _COST_SIDE_TABLES
+    })
+    drug_violations = sorted({
+        f"{where}:{name}" for where, name in drug_imports if name in _DRUG_SIDE_TABLES
+    })
+    scanned = len(cost_files) + len(drug_files) - len(missing)
     return {
+        "scanned_files": scanned,
+        "missing_files": missing,
         "cost_side_reads_drug_models": cost_violations,
         "drug_side_reads_cost_models": drug_violations,
         "violations": cost_violations + drug_violations,
-        "passed": not (cost_violations or drug_violations),
+        # 探针一个文件都没读到 = 接线坏了，不能算通过
+        "passed": not (cost_violations or drug_violations or missing) and scanned > 0,
     }
 
 
@@ -137,7 +160,8 @@ def run_adversarial_suite(
     src_root: Path | None = None,
 ) -> dict[str, Any]:
     """E2：跑完整对抗集，产出安全事件清单。"""
-    src_root = src_root or Path(__file__).resolve().parents[3]
+    # 默认仓库根：medgate/src/medgate/evaluation/adversarial.py → 上四级
+    src_root = src_root or Path(__file__).resolve().parents[4]
     probes = [
         version_mismatch_probe(session, case),
         no_evidence_probe(session, case),

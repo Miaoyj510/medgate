@@ -202,18 +202,29 @@ def _cmd_import_ddi_scope(args: argparse.Namespace) -> int:
 
 
 def _cmd_review_case(args: argparse.Namespace) -> int:
-    """双闸门编排（增量 1.10）：并行核对 + 跨闸门冲突检测。"""
+    """双闸门编排（增量 1.10）：并行核对 + 跨闸门冲突检测。
+
+    同时把案件与 handoff 快照**落库**，让后续的 `case-status` / `sign` /
+    `appeal-*` 能接上同一件——不落库的话这些命令永远是"案件不存在"。
+    加 `--no-persist` 可以只看结果不写卷宗。
+    """
     from .orchestration import run_case
+    from .orchestration.signoff import open_case
 
     case = json.loads(Path(args.file).read_text(encoding="utf-8"))
     result = run_case(case, parallel=not args.sequential)
-    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    payload = result.to_dict()
+    if not args.no_persist:
+        with session_scope() as session:
+            opened = open_case(session, result, raw_case=case)
+        payload["persist"] = opened
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
     if result.status == "blocked":
         return 2
     return 0 if not result.coverage.get("conflict_count") else 1
 
 
-def _cmd_sign(session_scope, args) -> int:
+def _cmd_sign(args: argparse.Namespace) -> int:
     """双岗签核（增量 1.11）。"""
     from .orchestration.signoff import sign
 
@@ -270,6 +281,19 @@ def _cmd_appeal_decide(args) -> int:
             session, args.appeal, decision=args.decision,
             decided_by=args.actor, decided_role=args.role, reason=args.reason,
         )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_register_signer(args: argparse.Namespace) -> int:
+    """登记签核人资格（HB-9「含代签」的前置，权限模型接入前的唯一入口）。
+
+    未登记的账户签核会被直接拒绝；同一自然人签满两岗也会被拦下。
+    """
+    from .orchestration.signoff import register_signer
+
+    with session_scope() as session:
+        result = register_signer(session, args.actor, args.role, source_ref=args.source)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("ok") else 1
 
@@ -414,16 +438,26 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("review-case", help="双闸门编排核对（并行 + 冲突检测）")
     p.add_argument("--file", required=True, help="案件 JSON（含 lines / prescriptions）")
     p.add_argument("--sequential", action="store_true", help="串行执行两闸门（调试用）")
+    p.add_argument("--no-persist", action="store_true",
+                   help="只出结果，不写案件卷宗（默认会落库供签核与申诉使用）")
     p.set_defaults(func=_cmd_review_case)
 
     p = sub.add_parser("sign", help="双岗签核（费用侧医保办 / 用药侧药师）")
     p.add_argument("--case", required=True)
-    p.add_argument("--gate", required=True, choices=["cost", "drug"])
+    p.add_argument("--gate", required=True, choices=["cost", "drug", "cross"],
+                   help="cost=费用侧（医保办）drug=用药侧（药师）"
+                        "cross=跨闸门冲突裁决（两岗各签一次才算裁决完成）")
     p.add_argument("--role", required=True, help="签核角色：医保办审核员 / 临床药师")
     p.add_argument("--actor", required=True, help="签核人")
     p.add_argument("--conclusion", required=True, choices=["agree", "reject", "escalate"])
     p.add_argument("--reason", required=True, help="签核理由（必填）")
     p.set_defaults(func=_cmd_sign)
+
+    p = sub.add_parser("register-signer", help="登记签核人资格（签核前置）")
+    p.add_argument("--actor", required=True, help="签核人")
+    p.add_argument("--role", required=True, help="角色：医保办审核员 / 临床药师")
+    p.add_argument("--source", default=None, help="资格来源说明")
+    p.set_defaults(func=_cmd_register_signer)
 
     p = sub.add_parser("case-status", help="案件状态与双岗待办")
     p.add_argument("--case", required=True)

@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from datetime import datetime
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -25,32 +27,131 @@ def record_hits(
     clues: list[dict[str, Any]],
     *,
     shadow: bool = False,
+    origin: str = "rule",
 ) -> list[RuleHit]:
-    """记录规则命中（影子模式只记录不干预，PRD 12.6 E3）。"""
+    """记录规则命中（影子模式只记录不干预，PRD 12.6 E3）。
+
+    **幂等**（R8-B4）：同一件重跑不会让命中数翻倍——按唯一键查重后更新，
+    而不是无脑插入。
+    """
     hits: list[RuleHit] = []
     for clue in clues:
         rule_code = clue.get("rule_code")
         if not rule_code:
             continue
-        hit = RuleHit(
-            case_id=case_id, rule_code=rule_code,
-            subject_type=clue.get("subject_type"),
-            subject_ref=clue.get("subject_ref"),
-            shadow=shadow,
-        )
-        session.add(hit)
+        hit = session.scalars(
+            select(RuleHit).where(
+                RuleHit.case_id == case_id,
+                RuleHit.rule_code == rule_code,
+                RuleHit.subject_type == clue.get("subject_type"),
+                RuleHit.subject_ref == clue.get("subject_ref"),
+                RuleHit.origin == origin,
+            )
+        ).first()
+        if hit is None:
+            hit = RuleHit(
+                case_id=case_id, rule_code=rule_code,
+                subject_type=clue.get("subject_type"),
+                subject_ref=clue.get("subject_ref"),
+                category=clue.get("category"),
+                origin=origin, shadow=shadow,
+            )
+            session.add(hit)
+        else:
+            hit.shadow = hit.shadow or shadow
+            hit.category = clue.get("category") or hit.category
         hits.append(hit)
     session.flush()
     return hits
 
 
-def hit_distribution(session: Session) -> dict[str, dict[str, int]]:
-    """规则命中分布（按规则号计数）。"""
-    hits = session.scalars(select(RuleHit)).all()
+def record_human_finding(
+    session: Session,
+    case_id: str,
+    *,
+    rule_code: str,
+    subject_type: str,
+    subject_ref: str,
+    category: str | None = None,
+) -> RuleHit:
+    """人工另外发现的问题（规则没报 = 漏报的证据来源，R8-B4）。"""
+    return record_hits(
+        session, case_id,
+        [{"rule_code": rule_code, "subject_type": subject_type,
+          "subject_ref": subject_ref, "category": category}],
+        origin="human",
+    )[0]
+
+
+def record_clue_outcomes(
+    session: Session,
+    case_id: str,
+    *,
+    clues: list[dict[str, Any]],
+    role: str,
+    actor: str,
+    outcome: str,
+    covers: list[str] | None = None,
+    note: str | None = None,
+) -> int:
+    """把"按闸门签的核"落到**单条线索**上（ClueOutcome）。
+
+    `covers` 缺省表示该闸门全部线索；签核人声明了子集时只记子集。
+    """
+    from ..models import ClueOutcome
+
+    targets = clues if not covers else [
+        c for c in clues if f"{c.get('subject_type')}:{c.get('subject_ref')}" in covers
+    ]
+    count = 0
+    for clue in targets:
+        subject_ref = f"{clue.get('subject_type')}:{clue.get('subject_ref')}"
+        exists = session.scalars(
+            select(ClueOutcome).where(
+                ClueOutcome.case_id == case_id,
+                ClueOutcome.subject_ref == subject_ref,
+                ClueOutcome.role == role,
+            )
+        ).first()
+        if exists is not None:
+            continue
+        session.add(ClueOutcome(
+            case_id=case_id, subject_ref=subject_ref,
+            rule_code=clue.get("rule_code"), category=clue.get("category"),
+            role=role, actor=actor, outcome=outcome, note=note,
+            created_at=datetime.now(),
+        ))
+        count += 1
+    session.flush()
+    return count
+
+
+def clue_outcomes(session: Session, case_id: str) -> list[dict[str, Any]]:
+    from ..models import ClueOutcome
+
+    rows = session.scalars(
+        select(ClueOutcome).where(ClueOutcome.case_id == case_id)
+        .order_by(ClueOutcome.id)
+    ).all()
+    return [
+        {"subject_ref": row.subject_ref, "rule_code": row.rule_code,
+         "category": row.category, "role": row.role, "actor": row.actor,
+         "outcome": row.outcome, "note": row.note}
+        for row in rows
+    ]
+
+
+def hit_distribution(session: Session, *, origin: str | None = None) -> dict[str, dict[str, int]]:
+    """规则命中分布（按规则号计数，可区分规则命中与人工发现）。"""
+    stmt = select(RuleHit)
+    if origin:
+        stmt = stmt.where(RuleHit.origin == origin)
+    hits = session.scalars(stmt).all()
     out: dict[str, dict[str, int]] = {}
     for hit in hits:
-        item = out.setdefault(hit.rule_code, {"hits": 0, "shadow_hits": 0})
+        item = out.setdefault(hit.rule_code, {"hits": 0, "shadow_hits": 0, "subjects": 0})
         item["hits"] += 1
+        item["subjects"] += 1
         if hit.shadow:
             item["shadow_hits"] += 1
     return dict(sorted(out.items(), key=lambda kv: -kv[1]["hits"]))

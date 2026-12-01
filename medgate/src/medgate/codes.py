@@ -159,3 +159,14 @@ APPEAL_RULE_FIX = "修正规则"
 APPEAL_ESCALATE_MANUAL = "升级人工"
 APPEAL_CONCLUSIONS = (APPEAL_UPHELD, APPEAL_CLUE_WITHDRAWN, APPEAL_RULE_FIX,
                       APPEAL_ESCALATE_MANUAL)
+
+# ================= 结论口径声明（FR-COST-06 / FR-DRUG-06 / PRD 11.7）=================
+# 这不是文档措辞，而是**随结果一起输出的字段**：任何看到线索的人
+# 都必须能就地读到"这是待核线索，不是拒付认定，也不是违规认定"。
+OUTPUT_DISCLAIMER = (
+    "本结果为**待核线索**与依据引用，不构成拒付认定、违规认定或临床结论；"
+    "费用侧结论由医保办作出，用药侧结论由临床药师作出。"
+)
+OUTPUT_DISCLAIMER_SCOPE = (
+    "未判定条目表示本轮依据不足，不得读作「没有问题」，也不得读作「存在问题」。"
+)

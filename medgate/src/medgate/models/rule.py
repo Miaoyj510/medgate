@@ -102,6 +102,29 @@ class RuleCandidate(Base):
     source_ref: Mapped[str | None] = mapped_column(String(256))
 
 
+class RuleConfirmation(Base):
+    """S8 的人工确认记录（PRD 9.5：药师（用药类）+ 医保办（费用类）+ 规则维护岗（三方））。
+
+    此前只有一个 `confirmed_by` 字段，**表达不出"三方都确认过"**——
+    而 S8 是全量必审步骤。现在一条候选对应多条确认记录，
+    齐备与否由 `pipeline.confirm()` 按分类判定（R8-B6）。
+    """
+
+    __tablename__ = "rule_confirmation"
+    __table_args__ = (
+        UniqueConstraint("candidate_id", "role", name="uq_rule_confirmation_role"),
+        Index("ix_rule_confirmation_candidate", "candidate_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    candidate_id: Mapped[int] = mapped_column(Integer)
+    role: Mapped[str] = mapped_column(String(32))
+    confirmer: Mapped[str] = mapped_column(String(64))
+    conclusion: Mapped[str] = mapped_column(String(16))   # agree / reject
+    note: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+
+
 class RuleRelease(Base):
     """S10：发布与灰度（可回滚，切换记录留痕）。"""
 
@@ -110,6 +133,7 @@ class RuleRelease(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     rule_code: Mapped[str] = mapped_column(String(64))
+    namespace: Mapped[str] = mapped_column(String(64), default="CN")
     version: Mapped[str] = mapped_column(String(32))
     scope_type: Mapped[str] = mapped_column(String(16), default=SCOPE_GLOBAL)
     scope_value: Mapped[str | None] = mapped_column(String(64))
@@ -145,15 +169,58 @@ class RuleCodeRegistry(Base):
 
 
 class RuleHit(Base):
-    """规则命中记录：案件 × 规则 × 主体（S9 影子运行 / FR-RULE-06 命中分布）。"""
+    """规则命中记录：案件 × 规则 × 主体（S9 影子运行 / FR-RULE-06 命中分布）。
+
+    **带唯一键**（R8-B4）：同一件跑两次影子不能让命中数翻倍，
+    否则 FR-RULE-06 的命中分布直接失真。
+
+    `origin` 区分两类事实，影子比对才有发现力：
+
+      · `rule`  = 系统规则命中；
+      · `human` = 人工在复核中**另外发现**的问题（规则没报）。
+        没有这一类，"漏报"就只能拿"签核全集 − 命中"算，而两者同源 → 恒为空。
+    """
 
     __tablename__ = "rule_hit"
-    __table_args__ = (Index("ix_hit_case", "case_id"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "case_id", "rule_code", "subject_type", "subject_ref", "origin",
+            name="uq_rule_hit",
+        ),
+        Index("ix_hit_case", "case_id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     case_id: Mapped[str] = mapped_column(String(64))
     rule_code: Mapped[str] = mapped_column(String(64))
     subject_type: Mapped[str | None] = mapped_column(String(32))
     subject_ref: Mapped[str | None] = mapped_column(String(64))
+    origin: Mapped[str] = mapped_column(String(16), default="rule")
+    category: Mapped[str | None] = mapped_column(String(32))
     hit_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     shadow: Mapped[bool] = mapped_column(default=False)   # 影子模式：只记录不干预
+
+
+class ClueOutcome(Base):
+    """人工对单条线索的处置结论（签核落到了哪几条线索上）。
+
+    签核记录是**按闸门**签的，影子运行要的是**按线索**的对错——
+    没有这一层，误报/漏报只能靠整件推定（R8-B4）。
+    """
+
+    __tablename__ = "clue_outcome"
+    __table_args__ = (
+        UniqueConstraint("case_id", "subject_ref", "role", name="uq_clue_outcome"),
+        Index("ix_clue_outcome_case", "case_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    case_id: Mapped[str] = mapped_column(String(64))
+    subject_ref: Mapped[str] = mapped_column(String(64))
+    rule_code: Mapped[str | None] = mapped_column(String(64))
+    category: Mapped[str | None] = mapped_column(String(32))
+    role: Mapped[str] = mapped_column(String(32))
+    actor: Mapped[str] = mapped_column(String(64))
+    outcome: Mapped[str] = mapped_column(String(16))     # agree / reject
+    note: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime)

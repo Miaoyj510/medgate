@@ -37,6 +37,8 @@ from sqlalchemy import func, select
 from ..catalog.version import VersionKey, resolve_version_key
 from ..codes import (
     CONFLICT_DATA,
+    OUTPUT_DISCLAIMER,
+    OUTPUT_DISCLAIMER_SCOPE,
     CONFLICT_SEMANTIC,
     CONFLICT_VERSION,
     DG_CATALOG_UNAVAILABLE,
@@ -93,6 +95,7 @@ class CaseResult:
         return {
             "case_id": self.case_id,
             "status": self.status,
+            "disclaimer": OUTPUT_DISCLAIMER,
             "version_key": self.version_key,
             "hard_blocks": list(self.hard_blocks),
             "cost": self.cost,
@@ -405,6 +408,9 @@ def _build_handoff(
         "evidence_refs": _evidence_refs(clues),
         "cross_gate_flags": list(conflicts),
         "gate_requirements": list(gate_requirements),
+        # FR-COST-06：口径声明随结果一起输出，而不是只写在文档里
+        "disclaimer": OUTPUT_DISCLAIMER,
+        "undetermined_disclaimer": OUTPUT_DISCLAIMER_SCOPE,
         "open_questions": list(open_questions),
         "degradation_flags": list(degradation_flags),
         "audit_ref": audit_ref,

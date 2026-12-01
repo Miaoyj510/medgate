@@ -33,6 +33,11 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ..codes import (
+    ROLE_CLINICAL_PHARMACIST,
+    ROLE_COST_REVIEWER,
+    ROLE_RULE_MAINTAINER,
+)
 from ..models import (
     CANDIDATE_BOUND,
     CANDIDATE_CLASSIFIED,
@@ -46,6 +51,7 @@ from ..models import (
     CLASS_UNCLASSIFIED,
     SCOPE_GLOBAL,
     RuleCandidate,
+    RuleConfirmation,
     RuleRelease,
 )
 
@@ -163,6 +169,54 @@ def _dsl_of(candidate: RuleCandidate) -> Dsl | None:
         return None
 
 
+def parse_conditions(
+    *,
+    variable: str,
+    op: str,
+    raw_value: str | None,
+) -> tuple[Dsl | None, str]:
+    """S5：把「变量 / 算子 / 取值域」解析成条件合取，返回 (DSL | None, 不可判定原因)。
+
+    取值域对齐规则（R8-B5）：
+
+      · **单变量**：整串就是该变量的取值，列表算子内部的 ";" 由 `parse_value` 拆；
+      · **多变量**：取值段的数量必须与变量数量**一致**。
+        数量不齐时此前把余段并入最后一个条件，结果给标量算子 `eq`
+        塞进 "粒;盒" 这种多值串——**静默造出一条永远不可能成立的规则**。
+        现在直接判不可判定，交人工改写（S5 的可判定率因此才是真数）。
+    """
+    variables = [v.strip() for v in str(variable or "").replace("，", ";").split(";") if v.strip()]
+    operators = [o.strip() for o in str(op or "").replace("，", ";").split(";") if o.strip()]
+    if not variables or not operators:
+        return None, "缺少变量或算子"
+    if len(variables) != len(operators):
+        return None, f"变量数 {len(variables)} 与算子数 {len(operators)} 不一致"
+    if raw_value is None or str(raw_value).strip() == "":
+        values: list[str | None] = [None] * len(variables)
+    elif len(variables) == 1:
+        values = [str(raw_value)]
+    else:
+        parts = [v.strip() for v in str(raw_value).replace("，", ";").split(";")]
+        if len(parts) != len(variables):
+            return None, (
+                f"多条件规则的取值段数 {len(parts)} 与变量数 {len(variables)} 不一致，"
+                "无法确定哪段属于哪个条件"
+            )
+        values = parts
+    conditions: list[Condition] = []
+    for var, operator, raw in zip(variables, operators, values):
+        if operator not in OPERATORS:
+            return None, f"算子「{operator}」不在受控算子集内"
+        parsed = parse_value(operator, raw)
+        if operator not in LIST_OPERATORS and isinstance(parsed, str) and ";" in parsed:
+            return None, (
+                f"标量算子「{operator}」拿到多值串「{parsed}」，"
+                "该规则不会被触发，需人工改写"
+            )
+        conditions.append(Condition(variable=var, op=operator, value=parsed))
+    return Dsl(conditions=tuple(conditions)), ""
+
+
 def formalize(
     candidate: RuleCandidate,
     *,
@@ -170,35 +224,11 @@ def formalize(
     op: str,
     raw_value: str | None,
 ) -> Dsl | None:
-    """S5：条件形式化。算子不认识 → 不可判定（返回 None，不猜）。
-
-    变量 / 算子 / 取值域三列都支持「;」分隔的**多条件合取**；
-    三列数量必须一致，对不上即不可判定。
-    """
-    variables = [v.strip() for v in str(variable or "").replace("，", ";").split(";") if v.strip()]
-    operators = [o.strip() for o in str(op or "").replace("，", ";").split(";") if o.strip()]
-    if not variables or not operators:
+    """S5 的写库入口：解析成功即把 DSL 落到候选规则上，失败返回 None。"""
+    dsl, _reason = parse_conditions(variable=variable, op=op, raw_value=raw_value)
+    if dsl is None:
+        candidate.dsl_json = None
         return None
-    if len(variables) != len(operators):
-        return None
-    # 取值域：单变量时整串是该变量的值（列表值内部的 ";" 交给 parse_value 拆）；
-    # 多变量时按 ";" 对齐，多出来的部分归给最后一个条件（列表值不能被拆散）。
-    parts = [v.strip() for v in str(raw_value or "").replace("，", ";").split(";")] if raw_value else []
-    values: list[str | None] = []
-    if len(variables) == 1:
-        values = [raw_value]
-    elif not parts:
-        values = [None] * len(variables)
-    elif len(parts) >= len(variables):
-        values = parts[: len(variables) - 1] + [";".join(parts[len(variables) - 1:])]
-    else:
-        values = parts + [None] * (len(variables) - len(parts))
-    conditions: list[Condition] = []
-    for var, operator, raw in zip(variables, operators, values):
-        if operator not in OPERATORS:
-            return None
-        conditions.append(Condition(variable=var, op=operator, value=parse_value(operator, raw)))
-    dsl = Dsl(conditions=tuple(conditions))
     candidate.dsl_json = _dump(dsl.to_dict())
     return dsl
 
@@ -260,7 +290,10 @@ def classify_and_bind(candidate: RuleCandidate) -> dict[str, Any]:
     candidate.classification = classification
     candidate.boundary_flag = boundary
     binding = bind(candidate)
-    if candidate.status == CANDIDATE_DRAFT:
+    # 列默认值要 INSERT 之后才生效，新建对象读到的 status 是 None，
+    # 所以"未分类"要按 `not status or draft` 判（同一坑在签核轮也踩过一次）
+    is_fresh = not candidate.status or candidate.status == CANDIDATE_DRAFT
+    if is_fresh:
         candidate.status = CANDIDATE_CLASSIFIED
     if binding["bound"] and candidate.status == CANDIDATE_CLASSIFIED:
         candidate.status = CANDIDATE_BOUND
@@ -323,8 +356,8 @@ def generate_samples(candidate: RuleCandidate) -> list[dict[str, Any]]:
     dsl = _dsl_of(candidate)
     if dsl is None:
         return []
-    positive = _facts_for(dsl, hit=True)
-    negative = _facts_for(dsl, hit=False)
+    positive = _facts_for(dsl, mode="positive")
+    negative = _facts_for(dsl, mode="negative")
     samples: list[dict[str, Any]] = []
     if positive:
         samples.append({
@@ -343,31 +376,125 @@ def generate_samples(candidate: RuleCandidate) -> list[dict[str, Any]]:
     return samples
 
 
-def _facts_for(dsl: Dsl, *, hit: bool) -> dict[str, Any] | None:
+def _facts_for(dsl: Dsl, *, mode: str) -> dict[str, Any] | None:
+    """按算子语义造事实。`mode` ∈ {"positive", "negative", "boundary"}。
+
+    R8-B5 修的三件事：
+
+      1. **方向**：`not_in` 的"规则触发"是值**不在**列表里，
+         此前正例给了列表内的值 → 正例求值 False、反例 True，样例本身是反的；
+      2. **边界**：`gt` 与 `gte` 此前共用同一对样例（差 ±1），
+         两者都能通过，等于没测边界。现在正例取"刚好越界一点点"，
+         另出一条 `boundary` 样例落在阈值本身上（gt 不应触发、gte 应触发）；
+      3. **取值域合法**：金额类字段不能造出负数单价，
+         此前 `number - 1` 在限价 0.35 时造出 -0.65 这种不可能的价格。
+    """
     facts: dict[str, Any] = {}
     for condition in dsl.conditions:
         value = condition.value
-        if condition.op == "exists":
-            facts[condition.variable] = True if hit else False
-        elif condition.op in LIST_OPERATORS:
+        op = condition.op
+        if op == "exists":
+            facts[condition.variable] = mode == "positive"
+        elif op in ("in", "match_any"):
             if not value:
                 return None
-            if hit:
-                facts[condition.variable] = list(value)[:1]
-            else:
-                facts[condition.variable] = ["__不存在的要素__"]
-        elif condition.op in ("gt", "gte", "lt", "lte"):
+            facts[condition.variable] = (
+                list(value)[:1] if mode == "positive" else ["__不在词典内的要素__"]
+            )
+        elif op == "not_in":
+            if not value:
+                return None
+            # 方向与 in 相反：不在列表里才算命中
+            facts[condition.variable] = (
+                ["__不在词典内的要素__"] if mode == "positive" else list(value)[:1]
+            )
+        elif op in ("gt", "gte", "lt", "lte"):
             try:
                 number = float(value)
             except (TypeError, ValueError):
                 return None
-            if hit:
-                facts[condition.variable] = number + 1 if condition.op in ("gt", "gte") else number - 1
-            else:
-                facts[condition.variable] = number - 1 if condition.op in ("gt", "gte") else number + 1
+            if mode == "boundary":
+                facts[condition.variable] = number
+                continue
+            # 阈值右侧一点点 = 触发；左侧一点点 = 不触发。金额不为负。
+            step = max(abs(number) * 0.01, 0.01)
+            above = number + step
+            below = max(number - step, 0.0)
+            upper_hits = op in ("gt", "gte")
+            facts[condition.variable] = (
+                above if (mode == "positive") == upper_hits else below
+            )
         else:
-            facts[condition.variable] = value if hit else "__不匹配__"
+            facts[condition.variable] = value if mode == "positive" else "__不匹配__"
     return facts or None
+
+
+def selfcheck_samples(candidate: RuleCandidate) -> list[dict[str, Any]]:
+    """S7 抽检：正例必须触发、反例必须不触发、边界样例按算子语义判定。
+
+    返回不一致的样例清单（空 = 该规则的形式化与语义自洽）。
+    这一步是**可判定率的实测证据**，不是装饰：样例造错时它会叫。
+    """
+    dsl = _dsl_of(candidate)
+    if dsl is None:
+        return [{
+            "rule_code": candidate.rule_code,
+            "issue": "规则不可形式化，无法生成样例",
+        }]
+    problems: list[dict[str, Any]] = []
+    for mode, expected_by_op in (
+        ("positive", True),
+        ("negative", False),
+        ("boundary", None),
+    ):
+        facts = _facts_for(dsl, mode=mode)
+        if facts is None:
+            problems.append({
+                "rule_code": candidate.rule_code,
+                "issue": f"{mode} 样例无法构造（取值域不合法或为空）",
+            })
+            continue
+        actual = evaluate_dsl(dsl, facts)
+        if mode == "boundary":
+            # 边界样例只在**单条件**规则上有确定语义
+            if len(dsl.conditions) != 1:
+                continue
+            op = dsl.conditions[0].op
+            # 阈值本身上是否触发：gte/lte/eq/in/match_any 触发；
+            # gt/lt/not_in 不触发（R8-B5）
+            expected = op in ("gte", "lte", "eq", "in", "match_any")
+            if expected is not actual:
+                problems.append({
+                    "rule_code": candidate.rule_code,
+                    "issue": f"边界样例与算子 {op} 的语义不符（期望 {expected}，实际 {actual}）",
+                })
+            continue
+        if actual != expected_by_op:
+            problems.append({
+                "rule_code": candidate.rule_code,
+                "issue": f"{mode} 样例求值为 {actual}，期望 {expected_by_op}（facts={facts}）",
+            })
+    return problems
+
+
+# 分类 → 必须确认的角色集合（PRD 9.5 S8：药师（用药类）+ 医保办（费用类）+ 规则维护岗）
+REQUIRED_CONFIRMERS: dict[str, tuple[str, ...]] = {
+    CLASS_COST: (ROLE_COST_REVIEWER, ROLE_RULE_MAINTAINER),
+    CLASS_DRUG: (ROLE_CLINICAL_PHARMACIST, ROLE_RULE_MAINTAINER),
+    CLASS_CROSS: (ROLE_COST_REVIEWER, ROLE_CLINICAL_PHARMACIST, ROLE_RULE_MAINTAINER),
+    CLASS_UNCLASSIFIED: (ROLE_COST_REVIEWER, ROLE_CLINICAL_PHARMACIST, ROLE_RULE_MAINTAINER),
+}
+
+
+def confirmations_for(session: Session, candidate: RuleCandidate) -> list[RuleConfirmation]:
+    return list(session.scalars(
+        select(RuleConfirmation).where(RuleConfirmation.candidate_id == candidate.id)
+        .order_by(RuleConfirmation.id)
+    ).all())
+
+
+def required_confirmer_roles(candidate: RuleCandidate) -> tuple[str, ...]:
+    return REQUIRED_CONFIRMERS.get(candidate.classification, REQUIRED_CONFIRMERS[CLASS_UNCLASSIFIED])
 
 
 def confirm(
@@ -375,25 +502,58 @@ def confirm(
     candidate: RuleCandidate,
     *,
     reviewer: str,
+    role: str,
     note: str | None = None,
+    conclusion: str = "agree",
 ) -> dict[str, Any]:
-    """S8：人工确认（FR-RULE-02）。
+    """S8：人工确认（FR-RULE-02 / R8-B6）。
 
-    跨类 / 边界项 / 绑定失败项**必审**，其余也要有确认人；确认后保留
-    批次号、原条款文本与转换人，不得丢失出处。
+    **一条候选规则要按分类集齐所有必需角色的确认才算通过**：
+    费用类要医保办 + 规则维护岗，用药类要药师 + 规则维护岗，
+    跨类与未分类要三方。此前只有一个 `confirmed_by` 字段，
+    一个确认动作就把"三方全量必审"变成了"一个人说了算"。
+
+    每次确认都是一条独立记录（追加写），保留角色、确认人、结论与意见。
     """
-    if not reviewer:
-        return {"ok": False, "reason": "必须记录确认人（FR-RULE-02）"}
-    if candidate.status == CANDIDATE_CONFIRMED:
-        return {"ok": False, "reason": "该候选规则已确认，确认记录不可修改"}
+    if not reviewer or not role:
+        return {"ok": False, "reason": "确认人与确认角色都不得为空（FR-RULE-02）"}
+    if conclusion not in ("agree", "reject"):
+        return {"ok": False, "reason": "确认结论只能是 agree 或 reject"}
     if not candidate.source_clause_text:
         return {"ok": False, "reason": "缺少原条款文本，不得确认（FR-RULE-02）"}
-    candidate.confirmed_by = reviewer
-    candidate.confirmed_at = _now()
-    candidate.review_note = note
-    candidate.status = CANDIDATE_CONFIRMED
+    required = required_confirmer_roles(candidate)
+    if role not in required:
+        return {"ok": False,
+                "reason": f"该分类（{candidate.classification}）的确认角色为 "
+                          f"{'/'.join(required)}，「{role}」不在其中",
+                "hard_block": "ROLE"}
+    already = confirmations_for(session, candidate)
+    if any(row.role == role for row in already):
+        return {"ok": False, "reason": f"角色「{role}」已确认过，确认记录只追加不可改"}
+
+    session.add(RuleConfirmation(
+        candidate_id=candidate.id, role=role, confirmer=reviewer,
+        conclusion=conclusion, note=note, created_at=_now(),
+    ))
+    if conclusion == "reject":
+        candidate.status = CANDIDATE_REJECTED
+        candidate.confirmed_by = reviewer
+        candidate.confirmed_at = _now()
+        candidate.review_note = note
+        session.flush()
+        return {"ok": True, "status": candidate.status, "pending_roles": [],
+                "reason": "该角色退回，候选规则不进入生产规则集"}
+
+    agreed = {row.role for row in already if row.conclusion == "agree"} | {role}
+    pending = [r for r in required if r not in agreed]
+    candidate.review_note = note or candidate.review_note
+    if not pending:
+        candidate.status = CANDIDATE_CONFIRMED
+        candidate.confirmed_by = " + ".join(sorted(agreed))
+        candidate.confirmed_at = _now()
     session.flush()
-    return {"ok": True, "status": candidate.status, "confirmed_by": reviewer}
+    return {"ok": True, "status": candidate.status, "pending_roles": pending,
+            "confirmed_by_roles": sorted(agreed), "reason": ""}
 
 
 def reject(
@@ -433,6 +593,7 @@ def release(
         return {"ok": False, "reason": "数据绑定失败，不得发布"}
     release_row = RuleRelease(
         rule_code=candidate.rule_code,
+        namespace=candidate.namespace or "CN",
         version=version or f"{candidate.batch_no}-r1",
         scope_type=scope_type,
         scope_value=scope_value,
@@ -475,21 +636,62 @@ def active_releases(session: Session, day: date | None = None) -> list[RuleRelea
     ]
 
 
+def _national_namespace_clause():
+    """国家规则的命名空间：`CN` 或未填写。"""
+    from sqlalchemy import or_
+
+    return or_(RuleCandidate.namespace == "CN", RuleCandidate.namespace.is_(None))
+
+
 def production_rules(session: Session, day: date | None = None) -> dict[str, dict[str, Any]]:
-    """生产规则集：已确认已发布且当前生效的规则。"""
+    """生产规则集：已确认已发布且当前生效的规则（R8-B6 修订）。
+
+    键是 **`(规则号, 命名空间)`** 而不是规则号：同一条规则号可以同时存在
+    国家条目与地方增补条目，用规则号当字典键会让后写入的**静默覆盖**先发布的。
+    另外候选表里同码多行时不再 `.first()` 取一条——**歧义即排除并报告**。
+    """
     out: dict[str, dict[str, Any]] = {}
+    ambiguous: list[str] = []
     for rel in active_releases(session, day):
-        candidate = session.scalars(
-            select(RuleCandidate).where(RuleCandidate.rule_code == rel.rule_code)
-        ).first()
-        out[rel.rule_code] = {
+        namespace = rel.namespace or "CN"
+        # 精确按 (规则号, 命名空间) 定位候选：同码的国家条目与地方增补
+        # 是两条合法规则，必须并存；只有**同一命名空间内**多候选才是歧义。
+        candidates = session.scalars(
+            select(RuleCandidate).where(
+                RuleCandidate.rule_code == rel.rule_code,
+                (RuleCandidate.namespace == namespace)
+                if namespace != "CN"
+                else _national_namespace_clause(),
+            ).order_by(RuleCandidate.id)
+        ).all()
+        if len(candidates) > 1:
+            ambiguous.append(
+                f"{rel.rule_code}::{namespace}（{len(candidates)} 条候选：批次 "
+                + "/".join(sorted({c.batch_no for c in candidates})) + "）"
+            )
+            continue
+        candidate = candidates[0] if candidates else None
+        if candidate is None:
+            ambiguous.append(f"{rel.rule_code}::{namespace}（发布记录找不到对应候选规则）")
+            continue
+        key = f"{rel.rule_code}::{namespace}"
+        if key in out:
+            ambiguous.append(f"{key}（同码同命名空间重复发布）")
+            continue
+        out[key] = {
             "release": rel,
             "candidate": candidate,
-            "classification": candidate.classification if candidate else None,
-            "namespace": candidate.namespace if candidate else None,
-            "priority": candidate.priority if candidate else 10,
-            "region_code": candidate.region_code if candidate else None,
+            "rule_code": rel.rule_code,
+            "namespace": candidate.namespace,
+            "classification": candidate.classification,
+            "priority": candidate.priority,
+            "region_code": candidate.region_code,
+            "confirmer_roles": [row.role for row in confirmations_for(session, candidate)
+                               if row.conclusion == "agree"],
         }
+    if ambiguous:
+        out["__ambiguous__"] = {"entries": ambiguous,
+                                "reason": "同码多义，未纳入生产规则集（不得取第一条）"}
     return out
 
 
