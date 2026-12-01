@@ -173,6 +173,25 @@ def evaluate_scope(
             governance=index.governance,
         )
 
+    # 病例比条款更粗：条款要求子要素，病例只登记了上位要素 → 粒度不足，
+    # 判未判定（R6-Q4②）。把"写得太粗"说成"不符合"是误拒。
+    coarser = [
+        el for el in required
+        if el.code not in case.direct_codes
+        and set(index.ancestors(el.code)) & set(case.direct_codes)
+    ]
+    if coarser:
+        return ScopeEvaluation(
+            state=SCOPE_UNKNOWN,
+            restriction_text=text,
+            required=tuple(sorted(required_codes)),
+            required_names=tuple(el.name for el in required),
+            case_elements=tuple(sorted(case.codes)),
+            relation=relation,
+            reason="病例诊断粒度不足以判断是否满足限定条件"
+                   "（条款要求更细的要素，病例只登记了上位要素），未判定",
+        )
+
     hit = required_codes & set(case.codes)
     missed = required_codes - set(case.codes)
     if hit:

@@ -90,6 +90,7 @@ CONTRA_HIT = "hit"
 CONTRA_OK = "ok"
 CONTRA_NO_ALLERGY_DATA = "no_allergy_data"
 CONTRA_NO_KEYWORDS = "no_keywords"
+CONTRA_KEYWORD_INCONSISTENT = "keyword_inconsistent"   # R6-S2：字段自相矛盾
 
 DOSE_OK = "ok"
 DOSE_OVER = "over"
@@ -102,7 +103,7 @@ IND_UNKNOWN = "unknown"
 DOSE_BASIS_DAILY = "daily"
 DOSE_BASIS_SINGLE = "single"
 
-CHECK_LINES = ("label", "contraindication", "dose", "indication")
+CHECK_LINES = ("label", "contraindication", "dose", "indication", "interaction")
 
 _SENTENCE_SPLIT = re.compile(r"[。；;\n]+")
 
@@ -313,7 +314,9 @@ def evaluate_prescription(
     """核查单张处方：禁忌 / 剂量 / 黑框警告 / 适应症候选 / 说明书缺失。"""
     day = version_key.service_date
     triple = version_key.version_triple
-    allergies = allergies or []
+    # allergies is None = **未提供过敏史**；[] = **已登记"无过敏史"**（R6-S1）
+    allergy_items = allergies if allergies is not None else []
+    allergies_provided = allergies is not None
     diagnoses = diagnoses or []
 
     name = str(prescription.get("name") or "").strip()
@@ -341,6 +344,9 @@ def evaluate_prescription(
             "spec": spec,
             "dosage_form": dosage_form,
             "generic_name": lookup.generic_name,
+            "dose": str(dose) if dose is not None else None,
+            "dose_unit": dose_unit,
+            "dose_basis": dose_basis,
             "states": states,
             "clues": clues,
             "undetermined_reasons": reasons,
@@ -351,6 +357,7 @@ def evaluate_prescription(
                 "contraindication": False,
                 "dose": False,
                 "indication": False,
+                "interaction": False,
             },
         }
     label = lookup.label
@@ -359,7 +366,7 @@ def evaluate_prescription(
     # --- 配伍禁忌：四态（R5-B1）---
     keywords = split_terms(label.allergen_keywords)
     contra_text = label.contraindication_text or ""
-    if not allergies:
+    if not allergies_provided:
         states["contraindication"] = CONTRA_NO_ALLERGY_DATA
         reasons.append("未提供过敏史，配伍禁忌未判定（没有数据不等于无禁忌）")
     elif not keywords:
@@ -371,38 +378,44 @@ def evaluate_prescription(
             "补录该品种的过敏原关键词",
         ))
     else:
-        hit_allergens = [kw for kw in keywords if any(kw in a for a in allergies)]
+        hit_allergens = [kw for kw in keywords if any(kw in a for a in allergy_items)]
         if hit_allergens:
-            states["contraindication"] = CONTRA_HIT
             in_text = [kw for kw in hit_allergens if kw in contra_text]
             if not in_text:
+                # R6-S2：说明书字段自相矛盾 → 未判定，不替它圆场
+                states["contraindication"] = CONTRA_KEYWORD_INCONSISTENT
+                reasons.append(
+                    "过敏原关键词与禁忌原文不一致，配伍禁忌未判定（说明书字段自相矛盾）"
+                )
                 governance.append(_gov(
                     GOV_KEYWORDS_MISSING, lookup.generic_name or name,
                     f"过敏原关键词 {'/'.join(hit_allergens)} 未出现在禁忌原文中，"
                     "说明书字段之间不自洽",
                     "核对说明书关键词与禁忌原文",
                 ))
-            clues.append({
-                "category": DRUG_CONTRAINDICATION,
-                "rule_code": RULE_CONTRAINDICATION,
-                "group": GROUP_VIOLATION,
-                "subject_type": SUBJECT_PRESCRIPTION,
-                "subject_ref": rx_ref,
-                "quote": _quote(contra_text, ("禁用于", "禁用", "不得")) or contra_text[:200],
-                "source_ref": f"drug_label.contraindications（说明书 {label.version}）",
-                "version_triple": triple,
-                "confidence": 0.9,
-                "undetermined_reason": None,
-                "detail": {
-                    "name": name,
-                    "generic_name": lookup.generic_name,
-                    "spec": lookup.spec,
-                    "dosage_form": lookup.dosage_form,
-                    "allergens": hit_allergens,
-                    "label_version": label.version,
-                    "field": "contraindications",
-                },
-            })
+            else:
+                states["contraindication"] = CONTRA_HIT
+                clues.append({
+                    "category": DRUG_CONTRAINDICATION,
+                    "rule_code": RULE_CONTRAINDICATION,
+                    "group": GROUP_VIOLATION,
+                    "subject_type": SUBJECT_PRESCRIPTION,
+                    "subject_ref": rx_ref,
+                    "quote": _quote(contra_text, ("禁用于", "禁用", "不得")) or contra_text[:200],
+                    "source_ref": f"drug_label.contraindications（说明书 {label.version}）",
+                    "version_triple": triple,
+                    "confidence": 0.9,
+                    "undetermined_reason": None,
+                    "detail": {
+                        "name": name,
+                        "generic_name": lookup.generic_name,
+                        "spec": lookup.spec,
+                        "dosage_form": lookup.dosage_form,
+                        "allergens": hit_allergens,
+                        "label_version": label.version,
+                        "field": "contraindications",
+                    },
+                })
         else:
             states["contraindication"] = CONTRA_OK
 
@@ -536,13 +549,28 @@ def evaluate_prescription(
             ))
         else:
             case = case_elements(session, diagnoses, day, index=idx)
-            if case.ambiguous or not case.resolvable:
+            broken = {g.get("code") for g in idx.governance}
+            if (broken & (set(case.codes) | {el.code for el in required})):
+                # R5-B6 残留：父要素链断裂时祖先闭包不可信 → 未判定
+                states["indication"] = IND_UNKNOWN
+                reasons.append("要素词典父子关系不完整，适应症未判定")
+                governance.extend(idx.governance)
+            elif case.ambiguous or not case.resolvable:
                 states["indication"] = IND_UNKNOWN
                 reasons.append("病例诊断要素无法解析，适应症未判定")
             else:
                 required_codes = {el.code for el in required}
+                coarser = [
+                    el for el in required
+                    if el.code not in case.direct_codes
+                    and set(idx.ancestors(el.code)) & set(case.direct_codes)
+                ]
                 hit = required_codes & set(case.codes)
-                if hit:
+                if coarser and not hit:
+                    # 病例诊断比说明书适应症更粗 → 粒度不足，未判定（R6-Q4②）
+                    states["indication"] = IND_UNKNOWN
+                    reasons.append("病例诊断粒度不足以判断适应症相关性，未判定")
+                elif hit:
                     states["indication"] = IND_MATCHED
                 else:
                     states["indication"] = IND_CANDIDATE
@@ -578,6 +606,8 @@ def evaluate_prescription(
         "contraindication": states.get("contraindication") in (CONTRA_HIT, CONTRA_OK),
         "dose": states.get("dose") in (DOSE_OK, DOSE_OVER),
         "indication": states.get("indication") in (IND_MATCHED, IND_CANDIDATE),
+        # interaction 在批级判定后回填（药对是案件级概念）
+        "interaction": True,
     }
     return {
         "rx_ref": rx_ref,
@@ -585,6 +615,9 @@ def evaluate_prescription(
         "spec": spec,
         "dosage_form": dosage_form,
         "generic_name": lookup.generic_name,
+        "dose": str(dose) if dose is not None else None,
+        "dose_unit": dose_unit,
+        "dose_basis": dose_basis,
         "states": states,
         "clues": clues,
         "undetermined_reasons": reasons,
@@ -628,6 +661,54 @@ def review_prescriptions(
         results.append(item)
         all_clues.extend(item["clues"])
         governance.extend(item["governance"])
+
+    # --- 两两相互作用（增量 1.9）---
+    # 归一失败的处方**不参与配对**（R6-S3）：拿未归一的原始名去查库，
+    # 查不到的原因会被误写成"不在覆盖范围内"，掩盖真正的归一问题。
+    resolved = [
+        (item["rx_ref"], item["generic_name"])
+        for item in results
+        if item.get("generic_name")
+    ]
+    ddi = evaluate_ddi(session, resolved, version_key)
+    all_clues.extend(ddi["clues"])
+    governance.extend(ddi["governance_backlog"])
+    for reason in ddi["reasons"]:
+        reasons[reason] = reasons.get(reason, 0) + ddi["reasons"][reason]
+
+    # --- 相互作用这条判定线回填到每张处方（R6-B5）---
+    pair_status = ddi.get("pair_status") or {}
+    no_library = not ddi.get("libraries")
+    for item in results:
+        generic = item.get("generic_name")
+        rx_ref = item.get("rx_ref")
+        if no_library:
+            state = "undetermined"
+            reason = "DDI 库未导入，相互作用未判定"
+        elif not generic:
+            state = "undetermined"
+            reason = "药品名称未归一，相互作用无法比对"
+        else:
+            involved = {
+                status for pair_ref, status in pair_status.items()
+                if generic in pair_ref.split("+")
+            }
+            if not involved:
+                state = "na"          # 该处方不与其他药同用，无药对可比
+                reason = None
+            elif "undetermined" in involved:
+                state = "undetermined"
+                reason = "涉及该处方的部分药对未判定，相互作用未判定"
+            else:
+                state = "checked"
+                reason = None
+        item["states"]["interaction"] = state
+        item["check_matrix"]["interaction"] = state in ("checked", "na")
+        if state == "undetermined" and reason:
+            item["undetermined_reasons"].append(reason)
+        item["covered"] = all(item["check_matrix"].values())
+
+    for item in results:
         for line in CHECK_LINES:
             if item["check_matrix"].get(line):
                 check_counts[line]["determined"] += 1
@@ -647,18 +728,6 @@ def review_prescriptions(
             if group in group_prescriptions:
                 group_prescriptions[group] += 1
 
-    # --- 两两相互作用（增量 1.9）---
-    resolved = [
-        (item["rx_ref"], item.get("generic_name") or item["name"])
-        for item in results
-        if item.get("generic_name") or item["name"]
-    ]
-    ddi = evaluate_ddi(session, resolved, version_key)
-    all_clues.extend(ddi["clues"])
-    governance.extend(ddi["governance_backlog"])
-    for reason in ddi["reasons"]:
-        reasons[reason] = reasons.get(reason, 0) + ddi["reasons"][reason]
-
     total = len(prescriptions)
     coverage = {
         "total_prescriptions": total,
@@ -677,6 +746,8 @@ def review_prescriptions(
         "check_matrix": check_counts,
         "ddi_pairs_total": ddi["pairs_total"],
         "ddi_pairs_checked": ddi["pairs_checked"],
+        "ddi_pairs_undetermined": ddi["pairs_undetermined"],
+        "ddi_libraries": ddi["libraries"],
     }
     return DrugReviewResult(
         prescriptions=tuple(results),

@@ -30,6 +30,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .common.text import halfwidth
 from .common.time import valid_at
 from .models import DiagnosisMapping, ScopeElement
 
@@ -37,10 +38,10 @@ _NOISE = re.compile(r"[\s　·、,，;；:：()（）\[\]【】/\\|\-]")
 
 
 def norm(text: str | None) -> str:
-    """归一：去空白与分隔符、大小写统一。"""
+    """归一：全角→半角、去空白与分隔符、大小写统一（R6-S6）。"""
     if not text:
         return ""
-    return _NOISE.sub("", str(text)).lower()
+    return _NOISE.sub("", halfwidth(str(text))).lower()
 
 
 def split_terms(value: str | None) -> list[str]:
@@ -170,7 +171,8 @@ def match_elements(text: str | None, elements: list[ScopeElement]) -> list[Scope
 class CaseElements:
     """病例诊断要素的解析结果。"""
 
-    codes: frozenset[str] = frozenset()
+    codes: frozenset[str] = frozenset()          # 祖先展开后的集合（用于命中判定）
+    direct_codes: frozenset[str] = frozenset()   # 直接命中的要素（用于粒度判定）
     details: tuple[str, ...] = ()
     resolvable: bool = False
     ambiguous: bool = False
@@ -179,6 +181,7 @@ class CaseElements:
     def to_dict(self) -> dict[str, Any]:
         return {
             "codes": sorted(self.codes),
+            "direct_codes": sorted(self.direct_codes),
             "details": list(self.details),
             "resolvable": self.resolvable,
             "ambiguous": self.ambiguous,
@@ -251,6 +254,7 @@ def case_elements(
     expanded = index.expand(codes) if index is not None else set(codes)
     return CaseElements(
         codes=frozenset(expanded),
+        direct_codes=frozenset(codes),
         details=tuple(details),
         resolvable=bool(codes),
         ambiguous=ambiguous,

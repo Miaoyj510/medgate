@@ -21,7 +21,13 @@ from medgate.catalog.importer import (
 )
 from medgate.catalog.version import resolve_version_key
 from medgate.coding.importer import import_code_links
-from medgate.drugs import import_drug_labels, review_prescriptions
+from medgate.drugs import (
+    import_ddi_libraries,
+    import_ddi_rules,
+    import_ddi_scope,
+    import_drug_labels,
+    review_prescriptions,
+)
 
 SEED_DIR = Path(__file__).resolve().parent.parent / "seed"
 CASE = SEED_DIR / "prescription_case_sample.json"
@@ -44,6 +50,9 @@ def session(monkeypatch):
             import_price_standards(SEED_DIR / "price_sample.csv", s)
             import_scope_elements(SEED_DIR / "scope_elements_sample.csv", s)
             import_drug_labels(SEED_DIR / "drug_labels_sample.csv", s)
+            import_ddi_libraries(SEED_DIR / "ddi_libraries_sample.csv", s)
+            import_ddi_rules(SEED_DIR / "ddi_rules_sample.csv", s)
+            import_ddi_scope(SEED_DIR / "ddi_scope_sample.csv", s)
             yield s
     finally:
         db.dispose_engine()
@@ -88,7 +97,7 @@ def test_no_allergy_data_is_undetermined_not_ok(session):
     """R5-B1：没有过敏史 = 未判定，不得记成"禁忌无问题"。"""
     case = _case()
     result = review_prescriptions(session, [case["prescriptions"][0]], _key(session),
-                                  allergies=[], diagnoses=case["diagnoses"])
+                                  allergies=None, diagnoses=case["diagnoses"])
     item = result.prescriptions[0]
     assert item["states"]["contraindication"] == "no_allergy_data"
     assert item["covered"] is False
@@ -258,5 +267,6 @@ def test_rx_ref_and_subject_keys(session):
     refs = [item["rx_ref"] for item in result.prescriptions]
     assert refs == ["RX1", "RX2", "RX3", "RX4"]
     for clue in result.clues:
-        assert clue["subject_type"] == "prescription"
-        assert clue["subject_ref"] in refs
+        assert clue["subject_type"] in {"prescription", "drug_pair"}
+        if clue["subject_type"] == "prescription":
+            assert clue["subject_ref"] in refs

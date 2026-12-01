@@ -23,7 +23,13 @@ from medgate.catalog.version import resolve_version_key
 from medgate.coding.importer import import_code_links
 from medgate.cost.price import PRICE_COMPLIANT, evaluate_price
 from medgate.cost.scope import SCOPE_MATCHED, SCOPE_UNKNOWN, evaluate_scope
-from medgate.drugs import import_drug_labels, review_prescriptions
+from medgate.drugs import (
+    import_ddi_libraries,
+    import_ddi_rules,
+    import_ddi_scope,
+    import_drug_labels,
+    review_prescriptions,
+)
 from medgate.models import DrugLabel, PriceStandard, ScopeElement
 
 SEED_DIR = Path(__file__).resolve().parent.parent / "seed"
@@ -46,6 +52,9 @@ def session(monkeypatch):
             import_price_standards(SEED_DIR / "price_sample.csv", s)
             import_scope_elements(SEED_DIR / "scope_elements_sample.csv", s)
             import_drug_labels(SEED_DIR / "drug_labels_sample.csv", s)
+            import_ddi_libraries(SEED_DIR / "ddi_libraries_sample.csv", s)
+            import_ddi_rules(SEED_DIR / "ddi_rules_sample.csv", s)
+            import_ddi_scope(SEED_DIR / "ddi_scope_sample.csv", s)
             s.commit()
             yield s
     finally:
@@ -80,21 +89,22 @@ def _rx(name="二甲双胍缓释片", spec="0.5g", **kw):
 def test_r5b1_allergy_data_missing_is_not_ok(session):
     """R5-B1：没有过敏史 = 未判定，不得记成"禁忌无问题"。"""
     result = review_prescriptions(session, [_rx()], _key(session),
-                                  allergies=[], diagnoses=[])
+                                  allergies=None, diagnoses=[])
     item = result.prescriptions[0]
     assert item["states"]["contraindication"] == "no_allergy_data"
     assert item["covered"] is False
 
 
-def test_r5b1_keyword_hit_does_not_require_keyword_in_text(session):
-    """R5-B1：关键词与禁忌原文不一致时仍应命中，并提示数据不自洽。"""
+def test_r5b1_keyword_inconsistent_is_undetermined(session):
+    """R6-S2：关键词与禁忌原文不一致 → 判未判定 + 治理（不替说明书圆场）。"""
     session.query(DrugLabel).filter(
         DrugLabel.generic_name == "二甲双胍缓释片").one().contraindication_text = "无特殊禁忌"
     session.flush()
     result = review_prescriptions(session, [_rx()], _key(session),
                                   allergies=["碘造影剂"], diagnoses=[])
     item = result.prescriptions[0]
-    assert item["states"]["contraindication"] == "hit"
+    assert item["states"]["contraindication"] == "keyword_inconsistent"
+    assert item["covered"] is False
     assert any("不自洽" in g["reason"] for g in result.governance_backlog)
 
 
@@ -230,7 +240,7 @@ def test_r5q1_label_missing_goes_to_backlog_not_clues(session):
 def test_r5q5_coverage_requires_every_check_line(session):
     """R5-Q5：覆盖 = 参与判定的判定线都有结论。"""
     result = review_prescriptions(session, [_rx()], _key(session),
-                                  allergies=[], diagnoses=[])
+                                  allergies=None, diagnoses=[])
     matrix = result.coverage["check_matrix"]
     assert matrix["contraindication"]["determined"] == 0
     assert result.coverage["covered_prescriptions"] == 0

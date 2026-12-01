@@ -124,14 +124,20 @@ def test_unresolvable_case_diagnosis_is_unknown(session):
 
 
 def test_broad_tag_does_not_satisfy_narrow_clause(session):
-    """宽标签「糖尿病」不能顶替窄要求「2型糖尿病」（R4-B3①）。"""
+    """宽标签「糖尿病」不能顶替窄要求「2型糖尿病」（R4-B3①）。
+
+    第 6 轮评审 R6-Q4②：条款要子要素、病例只登记了上位要素时，
+    属于**病例诊断粒度不足**，判未判定而不是"支付范围不符"（误拒）。
+    """
     result = evaluate_scope(
         session,
         restriction_text="限用于 2 型糖尿病患者",
         diagnoses=[{"tags": "糖尿病"}],
         version_key=_key(session),
     )
-    assert result.state == SCOPE_NOT_MATCHED
+    assert result.state == SCOPE_UNKNOWN
+    assert result.clue is None
+    assert "粒度不足" in (result.reason or "")
 
 
 def test_type1_diabetes_does_not_satisfy_type2_clause(session):

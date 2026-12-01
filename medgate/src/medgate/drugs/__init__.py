@@ -5,7 +5,12 @@
 """
 
 from .ddi import DdiFinding, evaluate_ddi
-from .importer import import_ddi_rules, import_ddi_scope, import_drug_labels
+from .importer import (
+    import_ddi_libraries,
+    import_ddi_rules,
+    import_ddi_scope,
+    import_drug_labels,
+)
 from .review import (
     CHECK_LINES,
     DrugReviewResult,
@@ -23,6 +28,7 @@ __all__ = [
     "LabelLookup",
     "evaluate_ddi",
     "evaluate_prescription",
+    "import_ddi_libraries",
     "import_ddi_rules",
     "import_ddi_scope",
     "import_drug_labels",

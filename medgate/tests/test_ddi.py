@@ -17,7 +17,12 @@ from medgate.catalog.importer import (
 )
 from medgate.catalog.version import resolve_version_key
 from medgate.coding.importer import import_code_links
-from medgate.drugs import import_ddi_rules, import_ddi_scope, import_drug_labels
+from medgate.drugs import (
+    import_ddi_libraries,
+    import_ddi_rules,
+    import_ddi_scope,
+    import_drug_labels,
+)
 from medgate.drugs.review import review_prescriptions
 from medgate.models import DrugLabel
 
@@ -41,6 +46,7 @@ def session(monkeypatch):
             import_price_standards(SEED_DIR / "price_sample.csv", s)
             import_scope_elements(SEED_DIR / "scope_elements_sample.csv", s)
             import_drug_labels(SEED_DIR / "drug_labels_sample.csv", s)
+            import_ddi_libraries(SEED_DIR / "ddi_libraries_sample.csv", s)
             import_ddi_rules(SEED_DIR / "ddi_rules_sample.csv", s)
             import_ddi_scope(SEED_DIR / "ddi_scope_sample.csv", s)
             yield s
@@ -82,7 +88,7 @@ def test_ddi_pair_produces_clue_with_severity_and_management(session):
     assert clue["detail"]["severity"] == "轻微"
     assert clue["detail"]["mechanism"]
     assert clue["detail"]["management"]
-    assert clue["detail"]["field"] == "drug_interactions"
+    assert clue["detail"]["field"] == "ddi_rule.mechanism"
     assert clue["subject_type"] == "drug_pair"
 
 
@@ -128,13 +134,13 @@ def test_pair_outside_library_scope_is_undetermined(session):
 
 
 def test_conflicting_severities_are_undetermined(session):
-    """同日命中多条规则且严重程度不一致 → 未判定，不择一。"""
+    """同一库内同日命中多条不一致的规则 → 未判定，不择一。"""
     from medgate.models import DdiRule
 
     session.add(DdiRule(
         drug_a="阿莫西林胶囊", drug_b="二甲双胍缓释片", severity="严重",
         mechanism="同日另一版本给出更高级别", management="按最高级别处置",
-        library_version="DDInter-示例-2024",
+        library_version="DDInter-示例-2025",
         effective_from=date(2026, 1, 1), effective_to=date(2026, 12, 31),
     ))
     session.flush()
@@ -146,6 +152,97 @@ def test_conflicting_severities_are_undetermined(session):
     assert not [c for c in result.clues if c["category"] == "药物相互作用"]
     assert any("未判定" in r for r in result.coverage["reasons"].keys())
 
+
+def test_library_priority_decides_between_libraries(session):
+    """R6-B2 / R6-Q2：多库并存按声明的优先级取，依据来自哪几库要留痕。"""
+    from medgate.models import DdiLibrary, DdiRule
+
+    session.add(DdiLibrary(
+        library_version="A-院内库", priority=50,
+        effective_from=date(2026, 1, 1), effective_to=date(2026, 12, 31),
+    ))
+    session.add(DdiRule(
+        drug_a="阿莫西林胶囊", drug_b="二甲双胍缓释片", severity="轻微",
+        mechanism="院内库机制描述", management="院内库管理策略",
+        library_version="A-院内库",
+        effective_from=date(2026, 1, 1), effective_to=date(2026, 12, 31),
+    ))
+    session.flush()
+    result = review_prescriptions(
+        session,
+        [_rx("二甲双胍缓释片", "0.5g"), _rx("阿莫西林胶囊", "0.25g")],
+        _key(session), allergies=["青霉素"], diagnoses=[],
+    )
+    clues = [c for c in result.clues if c["category"] == "药物相互作用"]
+    assert len(clues) == 1
+    detail = clues[0]["detail"]
+    assert detail["chosen_library"] == "DDInter-示例-2025"   # 优先级 10 < 50
+    assert set(detail["all_libraries"]) == {"DDInter-示例-2025", "A-院内库"}
+    assert clues[0]["evidence_version"].endswith("@DDInter-示例-2025")
+
+
+def test_same_priority_libraries_are_undetermined(session):
+    """R6-B2：同优先级的两个库同时命中 → 未判定，不得静默择一。"""
+    from medgate.models import DdiLibrary, DdiRule
+
+    session.add(DdiLibrary(
+        library_version="B-同优先级库", priority=10,
+        effective_from=date(2026, 1, 1), effective_to=date(2026, 12, 31),
+    ))
+    session.add(DdiRule(
+        drug_a="阿莫西林胶囊", drug_b="二甲双胍缓释片", severity="轻微",
+        mechanism="同优先级库机制描述", management="同优先级库管理策略",
+        library_version="B-同优先级库",
+        effective_from=date(2026, 1, 1), effective_to=date(2026, 12, 31),
+    ))
+    session.flush()
+    result = review_prescriptions(
+        session,
+        [_rx("二甲双胍缓释片", "0.5g"), _rx("阿莫西林胶囊", "0.25g")],
+        _key(session), allergies=["青霉素"], diagnoses=[],
+    )
+    assert not [c for c in result.clues if c["category"] == "药物相互作用"]
+    assert any("同优先级" in r for r in result.coverage["reasons"].keys())
+
+
+def test_rule_without_mechanism_yields_no_clue(session):
+    """R6-B6① / HB-4：缺依据原文即不出线索（空原文的违规线索是幻觉）。"""
+    from medgate.models import DdiRule
+
+    session.add(DdiRule(
+        drug_a="地高辛片", drug_b="二甲双胍缓释片", severity="严重",
+        mechanism=None, management="按最高级别处置",
+        library_version="DDInter-示例-2025",
+        effective_from=date(2026, 1, 1), effective_to=date(2026, 12, 31),
+    ))
+    session.flush()
+    result = review_prescriptions(
+        session,
+        [_rx("二甲双胍缓释片", "0.5g"), _rx("地高辛片", "0.25mg", 0.25)],
+        _key(session), allergies=["青霉素"], diagnoses=[],
+    )
+    assert not [c for c in result.clues if c["category"] == "药物相互作用"]
+    assert any("机制原文" in r for r in result.coverage["reasons"].keys())
+
+
+def test_scope_claiming_coverage_without_rules_warns(session):
+    """R6-B3：声称覆盖但该库该药没有任何规则 → 导入期就要报 warning。"""
+    from medgate.drugs import import_ddi_scope
+
+    path = SEED_DIR.parent / ".testtmp"
+    path.mkdir(parents=True, exist_ok=True)
+    file = path / "scope_no_rule.csv"
+    file.write_text(
+        "库版本,通用名,生效日期,失效日期,来源\n"
+        "DDInter-示例-2025,某未导规则的药,2026-01-01,2026-12-31,样例\n",
+        encoding="utf-8",
+    )
+    try:
+        report = import_ddi_scope(file, session)
+        assert report.inserted == 1
+        assert any(i.level == "warning" for i in report.issues)
+    finally:
+        file.unlink(missing_ok=True)
 
 def test_import_rejects_unknown_severity(tmpfile):
     """严重程度必须落在受控分级内。"""

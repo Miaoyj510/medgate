@@ -179,6 +179,17 @@ def _cmd_import_ddi_rules(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def _cmd_import_ddi_libraries(args: argparse.Namespace) -> int:
+    """导入 DDI 库版本元信息（优先级 / 生效区间）。"""
+    from .drugs import import_ddi_libraries
+
+    with session_scope() as session:
+        report = import_ddi_libraries(args.file, session)
+    print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) if args.json
+          else report.to_text())
+    return 0 if report.ok else 1
+
+
 def _cmd_import_ddi_scope(args: argparse.Namespace) -> int:
     """导入 DDI 库覆盖范围（增量 1.9）。"""
     from .drugs import import_ddi_scope
@@ -200,6 +211,67 @@ def _cmd_review_case(args: argparse.Namespace) -> int:
     if result.status == "blocked":
         return 2
     return 0 if not result.coverage.get("conflict_count") else 1
+
+
+def _cmd_sign(session_scope, args) -> int:
+    """双岗签核（增量 1.11）。"""
+    from .orchestration.signoff import sign
+
+    with session_scope() as session:
+        result = sign(
+            session, args.case,
+            gate=args.gate, role=args.role, actor=args.actor,
+            conclusion=args.conclusion, reason=args.reason,
+        )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_case_status(args) -> int:
+    """案件状态、双岗签核情况与待办。"""
+    from .orchestration.signoff import case_status
+
+    with session_scope() as session:
+        result = case_status(session, args.case)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("found") else 1
+
+
+def _cmd_appeal_submit(args) -> int:
+    """发起申诉（增量 1.12，PRD 8.9 A1）。"""
+    from .orchestration.appeal import submit_appeal
+
+    with session_scope() as session:
+        result = submit_appeal(
+            session, case_id=args.case, clue_id=args.clue,
+            appellant_role=args.role, reason=args.reason,
+            expected_action=args.action,
+        )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_appeal_pack(args) -> int:
+    """组装六层证据包（PRD 8.9 A3）。"""
+    from .orchestration.appeal import build_evidence_pack
+
+    with session_scope() as session:
+        result = build_evidence_pack(session, args.appeal)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_appeal_decide(args) -> int:
+    """复议签核并分类结论（PRD 8.9 A4/A5）。"""
+    from .orchestration.appeal import decide_appeal
+
+    with session_scope() as session:
+        result = decide_appeal(
+            session, args.appeal, decision=args.decision,
+            decided_by=args.actor, decided_role=args.role, reason=args.reason,
+        )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
 
 
 def _cmd_review_prescriptions(args: argparse.Namespace) -> int:
@@ -324,6 +396,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=_cmd_import_labels)
 
+    p = sub.add_parser("import-ddi-libraries", help="导入 DDI 库版本元信息（优先级）")
+    p.add_argument("--file", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_import_ddi_libraries)
+
     p = sub.add_parser("import-ddi-rules", help="导入 DDI 药品对规则")
     p.add_argument("--file", required=True)
     p.add_argument("--json", action="store_true")
@@ -338,6 +415,40 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--file", required=True, help="案件 JSON（含 lines / prescriptions）")
     p.add_argument("--sequential", action="store_true", help="串行执行两闸门（调试用）")
     p.set_defaults(func=_cmd_review_case)
+
+    p = sub.add_parser("sign", help="双岗签核（费用侧医保办 / 用药侧药师）")
+    p.add_argument("--case", required=True)
+    p.add_argument("--gate", required=True, choices=["cost", "drug"])
+    p.add_argument("--role", required=True, help="签核角色：医保办审核员 / 临床药师")
+    p.add_argument("--actor", required=True, help="签核人")
+    p.add_argument("--conclusion", required=True, choices=["agree", "reject", "escalate"])
+    p.add_argument("--reason", required=True, help="签核理由（必填）")
+    p.set_defaults(func=_cmd_sign)
+
+    p = sub.add_parser("case-status", help="案件状态与双岗待办")
+    p.add_argument("--case", required=True)
+    p.set_defaults(func=_cmd_case_status)
+
+    p = sub.add_parser("appeal-submit", help="对某条线索发起申诉")
+    p.add_argument("--case", required=True)
+    p.add_argument("--clue", required=True, help="线索 ID，如 fee_line:L1")
+    p.add_argument("--role", required=True, help="申诉人角色")
+    p.add_argument("--reason", required=True)
+    p.add_argument("--action", required=True, help="期望处置")
+    p.set_defaults(func=_cmd_appeal_submit)
+
+    p = sub.add_parser("appeal-pack", help="组装六层证据包")
+    p.add_argument("--appeal", required=True, type=int)
+    p.set_defaults(func=_cmd_appeal_pack)
+
+    p = sub.add_parser("appeal-decide", help="复议签核并给出分类结论")
+    p.add_argument("--appeal", required=True, type=int)
+    p.add_argument("--decision", required=True,
+                   choices=["维持", "撤销线索", "修正规则", "升级人工"])
+    p.add_argument("--actor", required=True)
+    p.add_argument("--role", required=True)
+    p.add_argument("--reason", required=True)
+    p.set_defaults(func=_cmd_appeal_decide)
 
     p = sub.add_parser("review-prescriptions", help="用药侧核查（禁忌/剂量/黑框/适应症候选）")
     p.add_argument("--file", required=True, help="案件 JSON（含 prescriptions）")

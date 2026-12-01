@@ -212,10 +212,16 @@ def run_cost_gate(
             for reason in line_reasons:
                 reasons[reason] = reasons.get(reason, 0) + 1
 
+        generic_name = entry.generic_name if entry is not None else (
+            cat.candidates[0].entry.generic_name if cat.candidates else name
+        )
         out_lines.append({
             "line_ref": line_ref,
             "name": name,
+            "generic_name": generic_name,
             "spec": spec,
+            "dose": line.get("dose"),
+            "dose_unit": line.get("dose_unit"),
             "catalog_match": cat.match_type,
             "mapped_code": coding_row.mapped_code if coding_row else None,
             "scope_state": scope_state,

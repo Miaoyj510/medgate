@@ -1,13 +1,25 @@
-"""双闸门编排与跨闸门冲突检测（增量 1.10）。
+"""双闸门编排与跨闸门冲突检测（增量 1.10；第 6 轮评审修订版）。
 
-对应 PRD 7.4（L3 编排运行时）、8.3（编排拓扑）、8.10（双闸门并行与冲突检测）：
+对应 PRD 7.4（L3 编排运行时）、8.3（编排拓扑）、8.6（Handoff 必填字段）、
+8.10（双闸门并行与冲突检测）、8.11（可观测性事件）。
 
-  · **并行**：单件内两闸门并行执行，各用各的会话；
-  · **汇合**：两闸门均返回线索集或降级声明；任一闸门异常 → 该闸门以「未判定」汇合，
-    不让一个闸门的失败拖垮整件；
-  · **硬阻断**：版本不可唯一解析（HB-1）时**不进入判定**，直接返回阻断结果；
-  · **冲突不自动消解**（PRD 8.10）：跨闸门矛盾全部标记为「跨闸门问题」，
-    独立于普通线索计数，交双岗复核处理。
+第 6 轮评审的根因改动：
+
+  R6-B1  **闸门执行失败不影响案件状态**。此前异常被吞成 `error` 字段，
+         `status` 只由冲突决定 → "费用侧整个没跑成"被读成"核完且没问题"。
+         现在：闸门失败 → `status=degraded` + `hard_blocks(GATE_ERROR)` +
+         `degradation_flags`（PRD 8.8 的容器），并产出 coverage 说明哪些没核。
+  R6-B4  **三类冲突都漏了一块**：
+         语义冲突只认"支付范围不符"，漏了"目录不符"与"限价不符"；
+         数据冲突只比规格，漏了剂量与"对侧缺项"（收了没开 / 开了没收）；
+         且两侧按**未归一的原始名称**对齐 —— 现在先归一再对齐。
+  R6-B6  线索四要素校验：缺 quote 或 version_triple 的线索**丢弃**（HB-4），
+         不降级透传。
+  R6-S8  阻断路径也要有 coverage 与两侧依据。
+  R6-S7  SQLite 下强制串行（两个会话并发写会 database is locked）；
+         1.11 起判定层要写留痕，并行不安全。
+  R6-Q5  `run_case(session, case)` 支持传入调用方的会话 → 同一快照；
+         不传时自建会话，并做"目录未导入"的显式告警，而不是静默 missing。
 
 跨闸门只交换三种信息（PRD 9.4）：药品成分标识、病例要素、冲突标记本身。
 **不做语义传递**——闸门一不读说明书，闸门二不读目录。
@@ -19,22 +31,39 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
+from sqlalchemy import func, select
+
 from ..catalog.version import VersionKey, resolve_version_key
-from ..codes import GROUP_ADVISORY, GROUP_CANDIDATE, GROUP_VIOLATION
+from ..codes import (
+    CONFLICT_DATA,
+    CONFLICT_SEMANTIC,
+    CONFLICT_VERSION,
+    DG_CATALOG_UNAVAILABLE,
+    DG_DRUG_KB_UNAVAILABLE,
+    EVENT_CONFLICT_FLAGGED,
+    EVENT_DEGRADE_TRIGGERED,
+    EVENT_EVIDENCE_DROPPED,
+    HB_EVIDENCE_MISSING,
+    HB_VERSION_UNRESOLVED,
+    ROLE_CLINICAL_PHARMACIST,
+    ROLE_COST_REVIEWER,
+    STATUS_BLOCKED,
+    STATUS_COMPLETED,
+    STATUS_DEGRADED,
+    STATUS_NEEDS_HUMAN,
+)
 from ..cost.gate import run_cost_gate
 from ..cost.scope import SCOPE_NOT_MATCHED
 from ..db import session_scope
 from ..drugs.review import CONTRA_OK, review_prescriptions
+from ..models import CatalogVersion
 
-CONFLICT_SEMANTIC = "语义冲突"
-CONFLICT_DATA = "数据冲突"
-CONFLICT_VERSION = "版本声明冲突"
-
-STATUS_COMPLETED = "completed"
-STATUS_NEEDS_HUMAN = "needs_human"
-STATUS_BLOCKED = "blocked"
-
-_GROUP_ORDER = {GROUP_VIOLATION: 0, GROUP_CANDIDATE: 1, GROUP_ADVISORY: 2}
+# 费用侧"不支付"的判定集合（PRD 8.10 冲突类型 1）
+_NOT_PAID_STATES = {
+    "catalog_not_found": "目录不符",
+    "scope_not_matched": "支付范围不符",
+    "price_over_limit": "限价不符",
+}
 
 
 @dataclass(frozen=True)
@@ -51,6 +80,13 @@ class CaseResult:
     conflicts: tuple[dict[str, Any], ...] = ()
     coverage: dict[str, Any] = field(default_factory=dict)
     governance_backlog: tuple[dict[str, Any], ...] = ()
+    degradation_flags: tuple[dict[str, Any], ...] = ()
+    cross_gate_flags: tuple[dict[str, Any], ...] = ()
+    gate_requirements: tuple[dict[str, Any], ...] = ()
+    handoff: dict[str, Any] = field(default_factory=dict)
+    audit_ref: str = ""
+    dropped_clues: int = 0
+    audit_events: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -64,7 +100,21 @@ class CaseResult:
             "conflicts": list(self.conflicts),
             "coverage": self.coverage,
             "governance_backlog": list(self.governance_backlog),
+            "degradation_flags": list(self.degradation_flags),
+            "cross_gate_flags": list(self.cross_gate_flags),
+            "gate_requirements": list(self.gate_requirements),
+            "handoff": self.handoff,
+            "audit_ref": self.audit_ref,
+            "dropped_clues": self.dropped_clues,
+            "audit_events": list(self.audit_events),
         }
+
+
+def _audit_ref(case_id: str, version_key: VersionKey | None) -> str:
+    """审计事件流引用（PRD 8.6 必填）。"""
+    if version_key is None:
+        return f"AUDIT:{case_id}:UNRESOLVED"
+    return f"AUDIT:{case_id}:{version_key.catalog_version}:{version_key.service_date}"
 
 
 def _run_cost_gate(case: dict[str, Any], version_key: VersionKey) -> dict[str, Any]:
@@ -80,13 +130,14 @@ def _run_cost_gate(case: dict[str, Any], version_key: VersionKey) -> dict[str, A
             return result.to_dict()
     except Exception as exc:  # noqa: BLE001
         # 汇合条件：闸门失败以「未判定」汇合，不阻断整件（PRD 8.10）
+        total = len(case.get("lines") or [])
         return {
             "lines": [],
             "clues": [],
-            "coverage": {"total_lines": len(case.get("lines") or []), "covered_lines": 0,
+            "coverage": {"total_lines": total, "covered_lines": 0,
                          "clean_lines": 0, "clued_lines": 0,
-                         "undetermined_lines": len(case.get("lines") or []),
-                         "reasons": {f"闸门一执行失败（{type(exc).__name__}）": 1}},
+                         "undetermined_lines": total,
+                         "reasons": {f"闸门一执行失败（{type(exc).__name__}）": total}},
             "mapping_backlog": [],
             "governance_backlog": [],
             "error": f"{type(exc).__name__}: {exc}",
@@ -101,23 +152,35 @@ def _run_drug_gate(case: dict[str, Any], version_key: VersionKey) -> dict[str, A
                 session,
                 case.get("prescriptions") or [],
                 version_key,
-                allergies=case.get("allergies") or [],
+                allergies=case.get("allergies"),
                 diagnoses=case.get("diagnoses") or [],
             )
             return result.to_dict()
     except Exception as exc:  # noqa: BLE001
+        total = len(case.get("prescriptions") or [])
         return {
             "prescriptions": [],
             "clues": [],
-            "coverage": {"total_prescriptions": len(case.get("prescriptions") or []),
+            "coverage": {"total_prescriptions": total,
                          "covered_prescriptions": 0, "clean_prescriptions": 0,
                          "clued_prescriptions": 0,
-                         "undetermined_prescriptions": len(case.get("prescriptions") or []),
-                         "reasons": {f"闸门二执行失败（{type(exc).__name__}）": 1}},
+                         "undetermined_prescriptions": total,
+                         "reasons": {f"闸门二执行失败（{type(exc).__name__}）": total}},
             "governance_backlog": [],
             "ddi": {},
             "error": f"{type(exc).__name__}: {exc}",
         }
+
+
+def _not_paid_state(line: dict[str, Any]) -> str | None:
+    """该费用明细是否处于"不支付"状态（PRD 8.10 冲突类型 1）。"""
+    if line.get("catalog_match") == "not_found":
+        return "catalog_not_found"
+    if line.get("scope_state") == SCOPE_NOT_MATCHED:
+        return "scope_not_matched"
+    if line.get("price_state") == "over_limit":
+        return "price_over_limit"
+    return None
 
 
 def _detect_semantic_conflicts(cost: dict[str, Any], drug: dict[str, Any]) -> list[dict[str, Any]]:
@@ -125,147 +188,428 @@ def _detect_semantic_conflicts(cost: dict[str, Any], drug: dict[str, Any]) -> li
 
     **不自动消解**：目录说"不付"、说明书说"能用"，两个结论都成立，
     系统无权替医保办或药师做取舍（PRD 9.4）。
+
+    "不支付"的集合含三种（R6-B4）：目录不符、支付范围不符、限价不符。
+    两侧按**归一后的通用名**对齐，不按原始名称字符串。
     """
     conflicts: list[dict[str, Any]] = []
-    not_paid = {
-        line["name"]: line for line in cost.get("lines") or []
-        if line.get("scope_state") == SCOPE_NOT_MATCHED
-    }
+    not_paid = [
+        (line, _not_paid_state(line))
+        for line in cost.get("lines") or []
+        if _not_paid_state(line)
+    ]
     if not not_paid:
         return conflicts
     for rx in drug.get("prescriptions") or []:
         states = rx.get("states") or {}
         if states.get("contraindication") != CONTRA_OK:
             continue
-        names = {rx.get("name"), rx.get("generic_name")}
-        for line_name, line in not_paid.items():
-            if line_name in names:
-                conflicts.append({
-                    "type": CONFLICT_SEMANTIC,
-                    "subject": line_name,
-                    "detail": "目录限定支付范围判为不符，但说明书未发现配伍禁忌；"
-                              "两者不自动消解，需人工判断",
-                    "cost_ref": line.get("line_ref"),
-                    "drug_ref": rx.get("rx_ref"),
-                })
+        rx_generic = rx.get("generic_name")
+        rx_names = {rx.get("name"), rx_generic}
+        for line, state in not_paid:
+            line_generic = line.get("generic_name")
+            line_names = {line.get("name"), line_generic}
+            if not (rx_names & line_names):
+                continue
+            kind = _NOT_PAID_STATES.get(state or "", "不支付")
+            conflicts.append({
+                "type": CONFLICT_SEMANTIC,
+                "subtype": state,
+                "subject": line_generic or line.get("name"),
+                "detail": f"目录侧判为「{kind}」，说明书侧未发现配伍禁忌；"
+                          "两者不自动消解，需人工判断",
+                "cost_ref": line.get("line_ref"),
+                "drug_ref": rx.get("rx_ref"),
+                "cost_evidence": {
+                    "line_ref": line.get("line_ref"),
+                    "catalog_match": line.get("catalog_match"),
+                    "scope_state": line.get("scope_state"),
+                    "price_state": line.get("price_state"),
+                },
+                "drug_evidence": {
+                    "rx_ref": rx.get("rx_ref"),
+                    "contraindication_state": states.get("contraindication"),
+                    "label_version": (rx.get("states") or {}).get("label"),
+                },
+            })
     return conflicts
 
 
 def _detect_data_conflicts(cost: dict[str, Any], drug: dict[str, Any]) -> list[dict[str, Any]]:
-    """PRD 8.10 冲突类型 2：处方要素与费用明细中的药品/规格不一致 → 要求补件。"""
+    """PRD 8.10 冲突类型 2：处方与费用明细的药品/剂量/规格不一致 → 要求补件。
+
+    三类（R6-B4）：规格不一致、剂量不一致、**对侧缺项**（收了没开 / 开了没收）。
+    两侧按归一后的通用名对齐。
+    """
     conflicts: list[dict[str, Any]] = []
-    cost_by_name: dict[str, list[dict[str, Any]]] = {}
+    cost_by_generic: dict[str, list[dict[str, Any]]] = {}
     for line in cost.get("lines") or []:
-        cost_by_name.setdefault(line.get("name") or "", []).append(line)
+        key = line.get("generic_name") or line.get("name") or ""
+        cost_by_generic.setdefault(key, []).append(line)
+
+    rx_by_generic: dict[str, list[dict[str, Any]]] = {}
     for rx in drug.get("prescriptions") or []:
         key = rx.get("generic_name") or rx.get("name") or ""
-        lines = cost_by_name.get(key) or []
-        if not lines:
-            continue
-        rx_spec = (rx.get("spec") or "").strip()
+        rx_by_generic.setdefault(key, []).append(rx)
+
+    for key, lines in cost_by_generic.items():
         for line in lines:
-            line_spec = (line.get("spec") or "").strip()
-            if line_spec and rx_spec and line_spec != rx_spec:
+            for rx in rx_by_generic.get(key, []):
+                line_spec = (line.get("spec") or "").strip()
+                rx_spec = (rx.get("spec") or "").strip()
+                if line_spec and rx_spec and line_spec != rx_spec:
+                    conflicts.append({
+                        "type": CONFLICT_DATA,
+                        "subtype": "spec_mismatch",
+                        "subject": key,
+                        "detail": f"费用明细规格「{line_spec}」与处方规格「{rx_spec}」不一致，要求补件核对",
+                        "cost_ref": line.get("line_ref"),
+                        "drug_ref": rx.get("rx_ref"),
+                        "cost_evidence": {"line_ref": line.get("line_ref"), "spec": line_spec},
+                        "drug_evidence": {"rx_ref": rx.get("rx_ref"), "spec": rx_spec},
+                    })
+                line_dose = line.get("dose")
+                rx_dose = rx.get("dose")
+                if line_dose is not None and rx_dose is not None:
+                    if str(line_dose) != str(rx_dose):
+                        conflicts.append({
+                            "type": CONFLICT_DATA,
+                            "subtype": "dose_mismatch",
+                            "subject": key,
+                            "detail": f"费用明细剂量「{line_dose}」与处方剂量「{rx_dose}」不一致，要求补件核对",
+                            "cost_ref": line.get("line_ref"),
+                            "drug_ref": rx.get("rx_ref"),
+                            "cost_evidence": {"line_ref": line.get("line_ref"), "dose": str(line_dose)},
+                            "drug_evidence": {"rx_ref": rx.get("rx_ref"), "dose": str(rx_dose)},
+                        })
+
+    # 对侧缺项：处方开了但没收费 / 收费了但无处方
+    for key, lines in cost_by_generic.items():
+        if key not in rx_by_generic:
+            for line in lines:
                 conflicts.append({
                     "type": CONFLICT_DATA,
+                    "subtype": "missing_in_prescription",
                     "subject": key,
-                    "detail": f"费用明细规格「{line_spec}」与处方规格「{rx_spec}」不一致，要求补件核对",
+                    "detail": "费用明细中的药品在处方中不存在（开了没收），要求补件核对",
                     "cost_ref": line.get("line_ref"),
+                    "drug_ref": None,
+                    "cost_evidence": {"line_ref": line.get("line_ref"), "name": line.get("name")},
+                    "drug_evidence": None,
+                })
+    for key, rxs in rx_by_generic.items():
+        if key not in cost_by_generic:
+            for rx in rxs:
+                conflicts.append({
+                    "type": CONFLICT_DATA,
+                    "subtype": "missing_in_fee",
+                    "subject": key,
+                    "detail": "处方中的药品在费用明细中不存在（收了没开），要求补件核对",
+                    "cost_ref": None,
                     "drug_ref": rx.get("rx_ref"),
+                    "cost_evidence": None,
+                    "drug_evidence": {"rx_ref": rx.get("rx_ref"), "name": rx.get("name")},
                 })
     return conflicts
 
 
-def _merge_clues(cost: dict[str, Any], drug: dict[str, Any]) -> list[dict[str, Any]]:
-    """合并两闸门线索：按 分组 → 置信度 排序，保留主体键。"""
+def _merge_clues(cost: dict[str, Any], drug: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+    """合并两闸门线索：按 分组 → 置信度 排序，保留主体键。
+
+    HB-4：缺 quote 或 version_triple 的线索**丢弃**并计数，不降级透传。
+    """
     merged = list(cost.get("clues") or []) + list(drug.get("clues") or [])
-    merged.sort(key=lambda c: (
-        _GROUP_ORDER.get(c.get("group", GROUP_ADVISORY), 3),
+    dropped = 0
+    kept: list[dict[str, Any]] = []
+    for clue in merged:
+        if not (clue.get("quote") or "").strip() or not clue.get("version_triple"):
+            dropped += 1
+            continue
+        kept.append(clue)
+    from ..codes import GROUP_ADVISORY, GROUP_CANDIDATE, GROUP_VIOLATION
+
+    order = {GROUP_VIOLATION: 0, GROUP_CANDIDATE: 1, GROUP_ADVISORY: 2}
+    kept.sort(key=lambda c: (
+        order.get(c.get("group", GROUP_ADVISORY), 3),
         -float(c.get("confidence") or 0),
         str(c.get("subject_ref") or ""),
     ))
-    return merged
+    return kept, dropped
 
 
-def run_case(case: dict[str, Any], *, parallel: bool = True) -> CaseResult:
-    """编排一件业务件：版本键 → 双闸门并行 → 冲突检测 → 汇合。
+def _gate_requirements(clues: list[dict[str, Any]], conflicts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """PRD 8.6：需要哪个人工闸门、哪个角色（FR-GATE-01）。"""
+    requirements: list[dict[str, Any]] = []
+    cost_clues = [c for c in clues if c.get("subject_type") == "fee_line"]
+    drug_clues = [c for c in clues if c.get("subject_type") in ("prescription", "drug_pair")]
+    if cost_clues:
+        requirements.append({
+            "gate": "cost", "role": ROLE_COST_REVIEWER,
+            "reason": f"费用侧 {len(cost_clues)} 条线索需医保办签核",
+        })
+    if drug_clues:
+        requirements.append({
+            "gate": "drug", "role": ROLE_CLINICAL_PHARMACIST,
+            "reason": f"用药侧 {len(drug_clues)} 条线索需药师签核",
+        })
+    if conflicts:
+        requirements.append({
+            "gate": "cross", "role": f"{ROLE_COST_REVIEWER} + {ROLE_CLINICAL_PHARMACIST}",
+            "reason": f"跨闸门冲突 {len(conflicts)} 处需双岗共同判断",
+        })
+    return requirements
+
+
+def _evidence_refs(clues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "rule_id": clue.get("rule_code"),
+            "quote": clue.get("quote"),
+            "source_ref": clue.get("source_ref"),
+            "version_triple": clue.get("version_triple"),
+            "evidence_version": clue.get("evidence_version"),
+            "subject_type": clue.get("subject_type"),
+            "subject_ref": clue.get("subject_ref"),
+        }
+        for clue in clues
+    ]
+
+
+def _build_handoff(
+    case_id: str, version_key: dict[str, Any], clues: list[dict[str, Any]],
+    coverage: dict[str, Any], conflicts: list[dict[str, Any]],
+    degradation_flags: list[dict[str, Any]], gate_requirements: list[dict[str, Any]],
+    audit_ref: str, open_questions: list[str],
+) -> dict[str, Any]:
+    """PRD 8.6 Handoff 契约：必填字段齐形。"""
+    return {
+        "case_id": case_id,
+        "from_agent": "orchestration.harness",
+        "to_agent": "human.gate",
+        "stage_from": "MERGING",
+        "stage_to": "REVIEWING",
+        "version_key": version_key,
+        "clue_ids": [f"{c.get('subject_type')}:{c.get('subject_ref')}" for c in clues],
+        "coverage_report": coverage,
+        "evidence_refs": _evidence_refs(clues),
+        "cross_gate_flags": list(conflicts),
+        "gate_requirements": list(gate_requirements),
+        "open_questions": list(open_questions),
+        "degradation_flags": list(degradation_flags),
+        "audit_ref": audit_ref,
+    }
+
+
+def _is_sqlite() -> bool:
+    try:
+        from ..config import get_settings
+        return bool(get_settings().is_sqlite)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def run_case(
+    case: dict[str, Any],
+    *,
+    session=None,
+    parallel: bool = True,
+) -> CaseResult:
+    """编排一件业务件：版本键 → 双闸门（并行）→ 冲突检测 → 汇合。
 
     `case` 的字段：
       case_id / region / service_date / lines / prescriptions / allergies /
       diagnoses / declared_catalog_version（可选，案件内嵌的版本声明）
+
+    `session`：传入调用方的会话 → 两闸门与版本键共用**同一快照**（串行执行）。
+    不传时自建会话：SQLite 强制串行（R6-S7），其他库可并行。
+    自建会话时**调用方的未提交数据不可见**——必须先提交。
     """
     case_id = str(case.get("case_id") or "CASE")
     region = str(case.get("region") or "")
     service_date = str(case.get("service_date") or "")
     hard_blocks: list[dict[str, Any]] = []
     conflicts: list[dict[str, Any]] = []
+    degradation_flags: list[dict[str, Any]] = []
 
-    with session_scope() as session:
-        version_key = resolve_version_key(session, region, service_date)
+    def _resolve(sess) -> VersionKey:
+        return resolve_version_key(sess, region, service_date)
+
+    def _catalog_count(sess) -> int:
+        return int(sess.scalar(select(func.count()).select_from(CatalogVersion)) or 0)
+
+    if session is not None:
+        version_key = _resolve(session)
+        catalog_count = _catalog_count(session)
+        cost = _run_cost_gate_shared(session, case, version_key)
+        drug = _run_drug_gate_shared(session, case, version_key)
+    else:
+        with session_scope() as probe:
+            version_key = _resolve(probe)
+            catalog_count = _catalog_count(probe)
+        if catalog_count == 0:
+            # R6-Q5②：目录都没导，不能静默"查不到"
+            hard_blocks.append({
+                "code": HB_VERSION_UNRESOLVED,
+                "reason": "医保目录尚未导入（版本登记表为空），无法解析版本键",
+                "candidates": [],
+            })
+            return CaseResult(
+                case_id=case_id, status=STATUS_BLOCKED,
+                version_key=version_key.to_dict(), hard_blocks=tuple(hard_blocks),
+                audit_ref=_audit_ref(case_id, version_key),
+                coverage={"reason": "医保目录未导入，费用侧与用药侧均未核"},
+            )
+        if parallel and not _is_sqlite():
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                cost_future = pool.submit(_run_cost_gate, case, version_key)
+                drug_future = pool.submit(_run_drug_gate, case, version_key)
+                cost = cost_future.result()
+                drug = drug_future.result()
+        else:
+            cost = _run_cost_gate(case, version_key)
+            drug = _run_drug_gate(case, version_key)
 
     if not version_key.resolved:
         # HB-1：版本不可唯一解析 → 不进入判定（不得降级放行）
         hard_blocks.append({
-            "code": "HB-1",
+            "code": HB_VERSION_UNRESOLVED,
             "reason": version_key.blocked_reason or "版本无法唯一解析",
             "candidates": list(version_key.catalog_candidates),
         })
         return CaseResult(
             case_id=case_id, status=STATUS_BLOCKED,
             version_key=version_key.to_dict(), hard_blocks=tuple(hard_blocks),
+            audit_ref=_audit_ref(case_id, version_key),
+            coverage={
+                "total_lines": len(case.get("lines") or []),
+                "total_prescriptions": len(case.get("prescriptions") or []),
+                "covered_lines": 0, "undetermined_lines": len(case.get("lines") or []),
+                "covered_prescriptions": 0,
+                "undetermined_prescriptions": len(case.get("prescriptions") or []),
+                "reason": "版本键无法唯一解析（HB-1），两闸门均未执行",
+            },
         )
 
     declared = str(case.get("declared_catalog_version") or "").strip()
     if declared and declared != version_key.catalog_version:
-        # PRD 8.10 冲突类型 3：版本声明冲突 → 标记并要求人工确认，必要时硬阻断
+        # PRD 8.10 冲突类型 3：版本声明冲突 → 标记并硬阻断（R6-Q3 决策 ①）
         conflicts.append({
             "type": CONFLICT_VERSION,
+            "subtype": "declared_catalog_version",
             "subject": version_key.catalog_version or "",
             "detail": f"案件声明的目录版本「{declared}」与编排器解析出的"
                       f"「{version_key.catalog_version}」不一致，需人工确认",
-            "cost_ref": None,
-            "drug_ref": None,
+            "cost_ref": None, "drug_ref": None,
+            "cost_evidence": {"declared_catalog_version": declared},
+            "drug_evidence": {"resolved_catalog_version": version_key.catalog_version},
         })
         hard_blocks.append({
-            "code": "HB-1",
+            "code": HB_VERSION_UNRESOLVED,
             "reason": f"案件声明的目录版本「{declared}」与解析结果"
                       f"「{version_key.catalog_version}」冲突，已阻断",
             "candidates": [declared, version_key.catalog_version or ""],
         })
+        coverage = {
+            "total_lines": len(case.get("lines") or []),
+            "total_prescriptions": len(case.get("prescriptions") or []),
+            "covered_lines": 0, "undetermined_lines": len(case.get("lines") or []),
+            "covered_prescriptions": 0,
+            "undetermined_prescriptions": len(case.get("prescriptions") or []),
+            "reason": "版本声明冲突（HB-1），两闸门均未执行",
+        }
+        audit_ref = _audit_ref(case_id, version_key)
         return CaseResult(
             case_id=case_id, status=STATUS_BLOCKED,
             version_key=version_key.to_dict(), hard_blocks=tuple(hard_blocks),
-            conflicts=tuple(conflicts),
+            conflicts=tuple(conflicts), coverage=coverage, audit_ref=audit_ref,
+            cross_gate_flags=tuple(conflicts),
+            handoff=_build_handoff(case_id, version_key.to_dict(), [], coverage,
+                                   conflicts, [], [], audit_ref,
+                                   ["版本声明冲突，需人工确认"]),
         )
 
-    if parallel:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            cost_future = pool.submit(_run_cost_gate, case, version_key)
-            drug_future = pool.submit(_run_drug_gate, case, version_key)
-            cost = cost_future.result()
-            drug = drug_future.result()
-    else:
-        cost = _run_cost_gate(case, version_key)
-        drug = _run_drug_gate(case, version_key)
+    # --- 闸门失败：必须影响案件状态（R6-B1）---
+    if cost.get("error"):
+        # PRD 8.8 DG-2：目录检索不可用 → 费用侧降级为"仅编码有效性 + 未判定"
+        degradation_flags.append({
+            "code": DG_CATALOG_UNAVAILABLE, "scope": "cost_gate",
+            "reason": f"费用侧执行失败：{cost['error']}",
+        })
+        hard_blocks.append({
+            "code": "GATE_ERROR",
+            "reason": f"费用侧执行失败：{cost['error']}",
+            "candidates": [],
+        })
+    if drug.get("error"):
+        # PRD 8.8 DG-1：说明书/DDI 检索不可用 → 用药侧降级为子集 + 未判定
+        degradation_flags.append({
+            "code": DG_DRUG_KB_UNAVAILABLE, "scope": "drug_gate",
+            "reason": f"用药侧执行失败：{drug['error']}",
+        })
+        hard_blocks.append({
+            "code": "GATE_ERROR",
+            "reason": f"用药侧执行失败：{drug['error']}",
+            "candidates": [],
+        })
 
     conflicts.extend(_detect_semantic_conflicts(cost, drug))
     conflicts.extend(_detect_data_conflicts(cost, drug))
-    clues = _merge_clues(cost, drug)
+    clues, dropped = _merge_clues(cost, drug)
 
     governance = list(cost.get("governance_backlog") or []) + list(
         drug.get("governance_backlog") or []
     )
+    # 用药侧降级（DDI / 说明书库不可用）
+    drug_coverage = drug.get("coverage") or {}
+    if not (drug_coverage.get("ddi_libraries") or []):
+        degradation_flags.append({
+            "code": DG_DRUG_KB_UNAVAILABLE, "scope": "drug_gate",
+            "reason": "DDI 库未导入或当天无生效库版本，相互作用整块未判定",
+        })
+
     coverage = {
         "cost": cost.get("coverage") or {},
-        "drug": drug.get("coverage") or {},
+        "drug": drug_coverage,
+        "total_lines": len(case.get("lines") or []),
+        "total_prescriptions": len(case.get("prescriptions") or []),
         "total_clues": len(clues),
-        "violation_clues": sum(1 for c in clues if c.get("group") == GROUP_VIOLATION),
-        "advisory_clues": sum(1 for c in clues if c.get("group") == GROUP_ADVISORY),
-        "candidate_clues": sum(1 for c in clues if c.get("group") == GROUP_CANDIDATE),
+        "violation_clues": sum(1 for c in clues if c.get("group") == "violation"),
+        "advisory_clues": sum(1 for c in clues if c.get("group") == "advisory"),
+        "candidate_clues": sum(1 for c in clues if c.get("group") == "candidate"),
         "conflict_count": len(conflicts),
         "governance_count": len(governance),
+        "degradation_count": len(degradation_flags),
+        "dropped_clues": dropped,
+        "data_gap_count": len(governance),
     }
-    status = STATUS_NEEDS_HUMAN if conflicts else STATUS_COMPLETED
+
+    if hard_blocks:
+        status = STATUS_DEGRADED if degradation_flags else STATUS_BLOCKED
+    elif conflicts:
+        status = STATUS_NEEDS_HUMAN
+    else:
+        status = STATUS_COMPLETED
+
+    audit_ref = _audit_ref(case_id, version_key)
+    gate_requirements = _gate_requirements(clues, conflicts)
+    open_questions = [c["detail"] for c in conflicts] + [
+        g.get("reason", "") for g in governance[:10] if g.get("reason")
+    ]
+    handoff = _build_handoff(case_id, version_key.to_dict(), clues, coverage,
+                             conflicts, degradation_flags, gate_requirements,
+                             audit_ref, open_questions)
+
+    events = []
+    if conflicts:
+        events.append({"event": EVENT_CONFLICT_FLAGGED, "case_id": case_id,
+                       "count": len(conflicts)})
+    if degradation_flags:
+        events.append({"event": EVENT_DEGRADE_TRIGGERED, "case_id": case_id,
+                       "flags": [f["code"] for f in degradation_flags]})
+    if dropped:
+        events.append({"event": EVENT_EVIDENCE_DROPPED, "case_id": case_id,
+                       "reason": HB_EVIDENCE_MISSING, "count": dropped})
+
     return CaseResult(
         case_id=case_id,
         status=status,
@@ -277,4 +621,53 @@ def run_case(case: dict[str, Any], *, parallel: bool = True) -> CaseResult:
         conflicts=tuple(conflicts),
         coverage=coverage,
         governance_backlog=tuple(governance),
+        degradation_flags=tuple(degradation_flags),
+        cross_gate_flags=tuple(conflicts),
+        gate_requirements=tuple(gate_requirements),
+        handoff=handoff,
+        audit_ref=audit_ref,
+        dropped_clues=dropped,
+        audit_events=tuple(events),
     )
+
+
+def _run_cost_gate_shared(session, case: dict[str, Any], version_key: VersionKey) -> dict[str, Any]:
+    """闸门一：复用调用方的会话（同一快照）。"""
+    try:
+        return run_cost_gate(
+            session, case.get("lines") or [], version_key,
+            diagnoses=case.get("diagnoses") or [],
+        ).to_dict()
+    except Exception as exc:  # noqa: BLE001
+        total = len(case.get("lines") or [])
+        return {
+            "lines": [], "clues": [],
+            "coverage": {"total_lines": total, "covered_lines": 0,
+                         "clean_lines": 0, "clued_lines": 0,
+                         "undetermined_lines": total,
+                         "reasons": {f"闸门一执行失败（{type(exc).__name__}）": total}},
+            "mapping_backlog": [], "governance_backlog": [],
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def _run_drug_gate_shared(session, case: dict[str, Any], version_key: VersionKey) -> dict[str, Any]:
+    """闸门二：复用调用方的会话（同一快照）。"""
+    try:
+        return review_prescriptions(
+            session, case.get("prescriptions") or [], version_key,
+            allergies=case.get("allergies"),
+            diagnoses=case.get("diagnoses") or [],
+        ).to_dict()
+    except Exception as exc:  # noqa: BLE001
+        total = len(case.get("prescriptions") or [])
+        return {
+            "prescriptions": [], "clues": [],
+            "coverage": {"total_prescriptions": total,
+                         "covered_prescriptions": 0, "clean_prescriptions": 0,
+                         "clued_prescriptions": 0,
+                         "undetermined_prescriptions": total,
+                         "reasons": {f"闸门二执行失败（{type(exc).__name__}）": total}},
+            "governance_backlog": [], "ddi": {},
+            "error": f"{type(exc).__name__}: {exc}",
+        }

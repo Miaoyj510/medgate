@@ -24,12 +24,12 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..catalog.importer import ImportReport, RowIssue, _parse_date, _parse_money, read_rows
 from ..common.time import overlaps
-from ..models import SEVERITIES, DdiRule, DdiScope, DrugLabel
+from ..models import SEVERITIES, DdiLibrary, DdiRule, DdiScope, DrugLabel
 from .units import normalize_unit
 
 # 说明书表头 → 内部字段（走别名归一，R5-S5）
@@ -69,6 +69,9 @@ DDI_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
 SCOPE_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "library_version": ("库版本", "知识库版本", "DDI库版本"),
     "generic_name": ("通用名", "通用名称", "药品名称"),
+    "priority": ("优先级", "库优先级", "priority"),
+    "effective_from": ("生效日期", "开始日期"),
+    "effective_to": ("失效日期", "结束日期"),
     "source_ref": ("来源", "数据来源", "出处"),
 }
 
@@ -304,6 +307,76 @@ def import_ddi_rules(path: str | Path, session: Session) -> ImportReport:
             ))
             report.inserted += 1
         else:
+            # 覆盖必须留痕：依据原文被清空 = 依据丢失（R6-B6④）
+            if exists.mechanism and not fields["mechanism"]:
+                report.issues.append(RowIssue(
+                    idx, "warning", "机制描述",
+                    "本次导入未提供机制描述，原有依据原文将被清空（依据丢失）", raw_row))
+            if exists.severity != fields["severity"]:
+                report.issues.append(RowIssue(
+                    idx, "warning", "严重程度",
+                    f"严重程度由「{exists.severity}」改为「{fields['severity']}」", raw_row))
+            for field_name, value in fields.items():
+                setattr(exists, field_name, value)
+            report.updated += 1
+    session.flush()
+    return report
+
+
+def import_ddi_libraries(path: str | Path, session: Session) -> ImportReport:
+    """导入 DDI 库版本元信息（优先级、来源、生效区间）。
+
+    多库并存是常态（院内库 + 国家级库）。没有优先级声明，判定端只能
+    按库名字典序静默择一（R6-B2）——所以优先级是**数据侧必须给的**。
+    """
+    report = ImportReport(source=str(path))
+    seen: set[str] = set()
+    for idx, raw_row in read_rows(path):
+        report.total_rows += 1
+        row = _flat(raw_row)
+        library_version = row.get("library_version") or ""
+        priority_raw = row.get("priority") or ""
+        eff_from = _parse_date(row.get("effective_from"))
+        eff_to = _parse_date(row.get("effective_to"))
+
+        problems: list[RowIssue] = []
+        if not library_version:
+            problems.append(RowIssue(idx, "error", "库版本", "缺少库版本", raw_row))
+        priority = None
+        if priority_raw:
+            try:
+                priority = int(priority_raw)
+            except ValueError:
+                problems.append(RowIssue(idx, "error", "优先级",
+                                          f"优先级「{priority_raw}」不是整数", raw_row))
+        if eff_from is not None and eff_to is not None and eff_from > eff_to:
+            problems.append(RowIssue(idx, "error", "生效日期",
+                                      f"生效日期 {eff_from} 晚于失效日期 {eff_to}，区间倒置", raw_row))
+        report.issues.extend(problems)
+        if any(p.level == "error" for p in problems):
+            report.invalid += 1
+            continue
+
+        if library_version in seen:
+            report.issues.append(RowIssue(idx, "error", "duplicate",
+                                          f"库版本「{library_version}」在本文件内重复", raw_row))
+            report.invalid += 1
+            continue
+        seen.add(library_version)
+
+        exists = session.scalars(
+            select(DdiLibrary).where(DdiLibrary.library_version == library_version)
+        ).first()
+        fields = {
+            "priority": priority if priority is not None else 100,
+            "effective_from": eff_from,
+            "effective_to": eff_to,
+            "source_ref": row.get("source_ref") or None,
+        }
+        if exists is None:
+            session.add(DdiLibrary(library_version=library_version, **fields))
+            report.inserted += 1
+        else:
             for field_name, value in fields.items():
                 setattr(exists, field_name, value)
             report.updated += 1
@@ -312,9 +385,11 @@ def import_ddi_rules(path: str | Path, session: Session) -> ImportReport:
 
 
 def import_ddi_scope(path: str | Path, session: Session) -> ImportReport:
-    """导入 DDI 库的覆盖范围（哪些通用名在库内）。
+    """导入 DDI 库的覆盖范围（哪些通用名在库内），带生效区间。
 
-    没有这张表，"库里查不到这一对"就会被当成"这两药没有相互作用"。
+    R6-B3：这张表不能是一张"声称表"。导入时按 (库版本, 通用名) 反查该库
+    的规则，为 0 条则报 warning——否则只要把药名抄进覆盖表，未导规则的部分
+    就会集体变成"已核、无已知相互作用"，这张表想防的问题从它本身回来了。
     """
     report = ImportReport(source=str(path))
     seen: set[tuple[str, str]] = set()
@@ -323,11 +398,16 @@ def import_ddi_scope(path: str | Path, session: Session) -> ImportReport:
         row = _flat(raw_row)
         library_version = row.get("library_version") or ""
         generic_name = row.get("generic_name") or ""
+        eff_from = _parse_date(row.get("effective_from"))
+        eff_to = _parse_date(row.get("effective_to"))
         problems: list[RowIssue] = []
         if not library_version:
             problems.append(RowIssue(idx, "error", "库版本", "缺少库版本", raw_row))
         if not generic_name:
             problems.append(RowIssue(idx, "error", "通用名", "缺少通用名", raw_row))
+        if eff_from is not None and eff_to is not None and eff_from > eff_to:
+            problems.append(RowIssue(idx, "error", "生效日期",
+                                      f"生效日期 {eff_from} 晚于失效日期 {eff_to}，区间倒置", raw_row))
         report.issues.extend(problems)
         if any(p.level == "error" for p in problems):
             report.invalid += 1
@@ -341,21 +421,37 @@ def import_ddi_scope(path: str | Path, session: Session) -> ImportReport:
             continue
         seen.add(key)
 
+        # 声称覆盖但该库该药一条规则都没有 → warning（R6-B3）
+        rule_count = session.scalar(
+            select(func.count()).select_from(DdiRule).where(
+                (DdiRule.library_version == library_version)
+                & ((DdiRule.drug_a == generic_name) | (DdiRule.drug_b == generic_name))
+            )
+        ) or 0
+        if rule_count == 0:
+            report.issues.append(RowIssue(
+                idx, "warning", "通用名",
+                f"声称覆盖「{generic_name}」，但库 {library_version} 中没有该药的任何规则", raw_row))
+
         exists = session.scalars(
             select(DdiScope).where(
                 DdiScope.library_version == library_version,
                 DdiScope.generic_name == generic_name,
             )
         ).first()
+        fields = {
+            "effective_from": eff_from,
+            "effective_to": eff_to,
+            "source_ref": row.get("source_ref") or None,
+        }
         if exists is None:
             session.add(DdiScope(
-                library_version=library_version, generic_name=generic_name,
-                source_ref=row.get("source_ref") or None,
+                library_version=library_version, generic_name=generic_name, **fields,
             ))
             report.inserted += 1
         else:
-            if row.get("source_ref"):
-                exists.source_ref = row.get("source_ref")
+            for field_name, value in fields.items():
+                setattr(exists, field_name, value)
             report.updated += 1
     session.flush()
     return report

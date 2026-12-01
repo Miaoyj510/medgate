@@ -11,7 +11,7 @@
 
 from __future__ import annotations
 
-import unicodedata
+from ..common.text import halfwidth as _halfwidth
 
 # 归一表：键是各种写法，值是标准单位
 UNIT_ALIASES: dict[str, str] = {
@@ -29,17 +29,6 @@ UNIT_ALIASES: dict[str, str] = {
     "片": "片", "粒": "粒", "支": "支", "袋": "袋", "丸": "丸",
     "瓶": "瓶", "袋装": "袋", "胶囊": "粒",
 }
-
-
-def _halfwidth(text: str) -> str:
-    """全角 → 半角，并去掉空白与常见修饰符。"""
-    out = []
-    for ch in text:
-        if ch.isspace():
-            continue
-        code = unicodedata.normalize("NFKC", ch)
-        out.append(code)
-    return "".join(out)
 
 
 def normalize_unit(raw: str | None) -> str | None:

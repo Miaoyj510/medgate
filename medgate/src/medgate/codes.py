@@ -89,3 +89,73 @@ CATEGORY_GROUP: dict[str, str] = {
     DRUG_INDICATION: GROUP_CANDIDATE,
     DRUG_BOXED_WARNING: GROUP_ADVISORY,
 }
+
+# ================= 编排层受控枚举（R6-S9）=================
+# 编排层的状态、冲突类型、硬阻断与降级编号此前是裸字符串，
+# 与 PRD 8.7 / 8.8 / 8.11 的编号对不上，现集中登记。
+
+# --- 案件状态 ---
+STATUS_COMPLETED = "completed"        # 两闸门都跑完且无冲突
+STATUS_NEEDS_HUMAN = "needs_human"    # 有冲突 / 有降级 / 需人工判断
+STATUS_BLOCKED = "blocked"            # 硬阻断（HB-1 / 版本声明冲突 / 闸门执行失败）
+STATUS_DEGRADED = "degraded"          # 至少一个闸门降级（DG-*）
+STATUS_PENDING_SIGNOFF = "pending_signoff"   # 等待双岗签核（增量 1.11）
+STATUS_SIGNED = "signed"              # 双岗齐备（增量 1.11）
+STATUS_APPEALED = "appealed"          # 申诉中（增量 1.12）
+STATUS_ARCHIVED = "archived"          # 已归档
+
+# --- 跨闸门冲突类型（PRD 8.10）---
+CONFLICT_SEMANTIC = "语义冲突"
+CONFLICT_DATA = "数据冲突"
+CONFLICT_VERSION = "版本声明冲突"
+CONFLICT_TYPES = (CONFLICT_SEMANTIC, CONFLICT_DATA, CONFLICT_VERSION)
+
+# --- 硬阻断编号（PRD 8.7）---
+HB_VERSION_UNRESOLVED = "HB-1"        # 版本无法唯一解析
+HB_LIMIT_NOT_PUBLIC = "HB-2"         # 限价不公开（受控未判定）
+HB_EVIDENCE_MISSING = "HB-4"         # 线索四要素缺一即丢弃
+HB_CROSS_KB = "HB-5"                 # 跨闸门读对方的知识库
+HB_SIGNOFF_MISSING = "HB-6"          # 双岗任一未签核
+HB_PACKET_INCOMPLETE = "HB-7"        # 归档前证据包六层不齐
+HB_SIGNOFF_ROLE = "HB-9"             # 签核人角色与闸门要求不符
+HB_SNAPSHOT_UNAVAILABLE = "HB-10"    # 申诉复核时原版本快照不可用
+HB_SIGNOFF_FIELDS = "HB-11"          # 签核记录六要素不齐
+
+# --- 降级编号（PRD 8.8）---
+DG_DRUG_KB_UNAVAILABLE = "DG-1"       # 说明书/DDI 检索不可用
+DG_CATALOG_UNAVAILABLE = "DG-2"       # 目录检索不可用
+DG_GATE_ERROR = "DG-GATE"             # 闸门执行异常（编排层自用）
+
+# --- 审计事件名（PRD 8.11）---
+EVENT_CLUE_CREATED = "gate.clue.created"
+EVENT_VERSION_RESOLVED = "gate.version.resolved"
+EVENT_COVERAGE_UPDATED = "gate.coverage.updated"
+EVENT_CONFLICT_FLAGGED = "crossgate.conflict.flagged"
+EVENT_HUMAN_SIGNED = "human.gate.signed"
+EVENT_HUMAN_REJECTED = "human.gate.rejected"
+EVENT_HUMAN_ESCALATED = "human.gate.escalated"
+EVENT_EVIDENCE_DROPPED = "output.evidence.dropped"
+EVENT_DEGRADE_TRIGGERED = "degrade.triggered"
+EVENT_APPEAL_SUBMITTED = "appeal.submitted"
+EVENT_APPEAL_PACKET = "appeal.packet.ready"
+EVENT_APPEAL_DECIDED = "appeal.decided"
+
+# --- 签核角色（PRD 6.6 FR-GATE-01）---
+ROLE_COST_REVIEWER = "医保办审核员"
+ROLE_CLINICAL_PHARMACIST = "临床药师"
+ROLE_RULE_MAINTAINER = "规则维护岗"
+SIGNOFF_ROLES = (ROLE_COST_REVIEWER, ROLE_CLINICAL_PHARMACIST)
+
+# --- 签核结论 ---
+SIGNOFF_AGREE = "agree"              # 认可线索
+SIGNOFF_REJECT = "reject"            # 驳回
+SIGNOFF_ESCALATE = "escalate"        # 升级
+SIGNOFF_CONCLUSIONS = (SIGNOFF_AGREE, SIGNOFF_REJECT, SIGNOFF_ESCALATE)
+
+# --- 申诉结论（PRD 6.5 FR-APPEAL-04）---
+APPEAL_UPHELD = "维持"
+APPEAL_CLUE_WITHDRAWN = "撤销线索"
+APPEAL_RULE_FIX = "修正规则"
+APPEAL_ESCALATE_MANUAL = "升级人工"
+APPEAL_CONCLUSIONS = (APPEAL_UPHELD, APPEAL_CLUE_WITHDRAWN, APPEAL_RULE_FIX,
+                      APPEAL_ESCALATE_MANUAL)

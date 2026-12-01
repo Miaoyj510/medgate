@@ -16,7 +16,12 @@ from medgate.catalog.importer import (
     import_scope_elements,
 )
 from medgate.coding.importer import import_code_links
-from medgate.drugs import import_ddi_rules, import_ddi_scope, import_drug_labels
+from medgate.drugs import (
+    import_ddi_libraries,
+    import_ddi_rules,
+    import_ddi_scope,
+    import_drug_labels,
+)
 from medgate.orchestration import (
     CONFLICT_DATA,
     CONFLICT_SEMANTIC,
@@ -47,6 +52,7 @@ def session(monkeypatch):
             import_price_standards(SEED_DIR / "price_sample.csv", s)
             import_scope_elements(SEED_DIR / "scope_elements_sample.csv", s)
             import_drug_labels(SEED_DIR / "drug_labels_sample.csv", s)
+            import_ddi_libraries(SEED_DIR / "ddi_libraries_sample.csv", s)
             import_ddi_rules(SEED_DIR / "ddi_rules_sample.csv", s)
             import_ddi_scope(SEED_DIR / "ddi_scope_sample.csv", s)
             # 提交后再 yield：编排层会用**自己的**会话并行跑两闸门，

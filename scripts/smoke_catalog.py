@@ -31,12 +31,23 @@ from medgate import config, db  # noqa: E402
 from medgate.coding import import_code_links, review_fee_lines  # noqa: E402
 from medgate.cost import run_cost_gate  # noqa: E402
 from medgate.drugs import (  # noqa: E402
+    import_ddi_libraries,
     import_ddi_rules,
     import_ddi_scope,
     import_drug_labels,
     review_prescriptions,
 )
 from medgate.orchestration import run_case  # noqa: E402
+from medgate.orchestration.appeal import (  # noqa: E402
+    build_evidence_pack,
+    decide_appeal,
+    submit_appeal,
+)
+from medgate.orchestration.signoff import (  # noqa: E402
+    can_archive,
+    open_case,
+    sign,
+)
 from medgate.catalog import (  # noqa: E402
     import_aliases,
     import_catalog,
@@ -55,6 +66,7 @@ FEE_LINES = ROOT / "medgate" / "seed" / "fee_lines_sample.json"
 PRICES = ROOT / "medgate" / "seed" / "price_sample.csv"
 FEE_CASE = ROOT / "medgate" / "seed" / "fee_case_sample.json"
 SCOPE_ELEMENTS = ROOT / "medgate" / "seed" / "scope_elements_sample.csv"
+DDI_LIBRARIES = ROOT / "medgate" / "seed" / "ddi_libraries_sample.csv"
 DDI_RULES = ROOT / "medgate" / "seed" / "ddi_rules_sample.csv"
 DDI_SCOPE = ROOT / "medgate" / "seed" / "ddi_scope_sample.csv"
 CASE = ROOT / "medgate" / "seed" / "case_sample.json"
@@ -78,8 +90,9 @@ EXPECTED = {
     "gate_clues": 1,
     "scope_elements_inserted": 10,
     "drug_labels_inserted": 5,
+    "ddi_libraries_inserted": 1,
     "ddi_rules_inserted": 4,
-    "ddi_scope_inserted": 8,
+    "ddi_scope_inserted": 7,
     "rx_total": 4,
     "rx_covered": 4,
     "rx_clued": 4,
@@ -87,9 +100,22 @@ EXPECTED = {
     "ddi_pairs_checked": 3,
     "ddi_findings": 1,
     "case_status": "needs_human",
-    "case_conflicts": 2,
+    "case_conflicts": 3,
     "case_clues": 6,
+    "signoff_status_pending": "G1_PENDING",
+    "signoff_status_both": "G1_BOTH_SIGNED",
+    "appeal_layers": 6,
+    "appeal_case_status": "G1_SIGNED_OVERRIDE",
 }
+
+
+def _test_counts() -> dict[str, int]:
+    """每个测试文件的用例数（R6-S10：文档里的用例数不再手抄）。"""
+    out: dict[str, int] = {}
+    tests_dir = ROOT / "medgate" / "tests"
+    for path in sorted(tests_dir.glob("test_*.py")):
+        out[path.name] = path.read_text(encoding="utf-8").count("\ndef test_")
+    return out
 
 
 def main() -> int:
@@ -110,6 +136,7 @@ def main() -> int:
             price_report = import_price_standards(PRICES, session)
             scope_report = import_scope_elements(SCOPE_ELEMENTS, session)
             label_report = import_drug_labels(DRUG_LABELS, session)
+            ddi_library_report = import_ddi_libraries(DDI_LIBRARIES, session)
             ddi_rule_report = import_ddi_rules(DDI_RULES, session)
             ddi_scope_report = import_ddi_scope(DDI_SCOPE, session)
 
@@ -149,6 +176,40 @@ def main() -> int:
         case_input = json.loads(CASE.read_text(encoding="utf-8"))
         case_result = run_case(case_input)
 
+        # 双岗签核（增量 1.11）+ 申诉复核（增量 1.12）
+        with db.session_scope() as s:
+            record = open_case(s, case_result, raw_case=case_input)
+            s.flush()
+            signoff_pending = record.status
+            sign(s, record.case_id, gate="cost", role="医保办审核员",
+                 actor="李医保", conclusion="agree", reason="费用侧线索已核")
+            s.flush()
+            archive_after_one = can_archive(s, record.case_id)["allowed"]
+            sign(s, record.case_id, gate="drug", role="临床药师",
+                 actor="张药师", conclusion="agree", reason="用药侧线索已核")
+            s.flush()
+            signoff_both = record.status
+            archive_ok = can_archive(s, record.case_id)["allowed"]
+            clue_id = next(
+                f"fee_line:{c['subject_ref']}" for c in case_result.clues
+                if c["subject_type"] == "fee_line"
+            )
+            submitted = submit_appeal(
+                s, case_id=record.case_id, clue_id=clue_id,
+                appellant_role="临床药师", reason="该用药有临床必要性",
+                expected_action="撤销线索",
+            )
+            s.flush()
+            pack = build_evidence_pack(s, submitted["appeal_id"])
+            s.flush()
+            decided = decide_appeal(
+                s, submitted["appeal_id"], decision="撤销线索",
+                decided_by="张药师", decided_role="临床药师", reason="临床必要性成立",
+            )
+            s.flush()
+            appeal_case_status = decided.get("case_status", "")
+            appeal_layers = len(pack.get("layers") or {})
+
         actual = {
             "total_rows": report.total_rows,
             "inserted": report.inserted,
@@ -167,6 +228,7 @@ def main() -> int:
             "gate_clues": len(gate_result.clues),
             "scope_elements_inserted": scope_report.inserted,
             "drug_labels_inserted": label_report.inserted,
+            "ddi_libraries_inserted": ddi_library_report.inserted,
             "ddi_rules_inserted": ddi_rule_report.inserted,
             "ddi_scope_inserted": ddi_scope_report.inserted,
             "rx_total": rx_result.coverage["total_prescriptions"],
@@ -178,10 +240,21 @@ def main() -> int:
             "case_status": case_result.status,
             "case_conflicts": len(case_result.conflicts),
             "case_clues": len(case_result.clues),
+            "signoff_status_pending": signoff_pending,
+            "signoff_status_both": signoff_both,
+            "appeal_layers": appeal_layers,
+            "appeal_case_status": appeal_case_status,
         }
         for key_name, expected in EXPECTED.items():
             if actual[key_name] != expected:
                 failures.append(f"{key_name}: 期望 {expected}，实际 {actual[key_name]}")
+
+        if archive_after_one:
+            failures.append("单岗签核后不应允许归档（HB-6）")
+        if not archive_ok:
+            failures.append("双岗齐备后应允许归档")
+        if not pack.get("ok"):
+            failures.append(f"六层证据包不齐：{pack.get('missing_layers')}")
 
         error_fields = sorted({i.field for i in report.errors})
         if error_fields != ["duplicate", "effective_to", "generic_name"]:
@@ -200,11 +273,16 @@ def main() -> int:
         "编码 11 条；别名 6 条；映射 12 条；"
         "费用编码核查 覆盖 2 / 未判定 2 / 待办 2；价格标准 12 条；"
         "闸门一组合 覆盖 3/3、线索 1（支付范围不符）；"
-        "要素词典 10 条、说明书 5 条、DDI 规则 4 条、库覆盖 8 条；"
+        "要素词典 10 条、说明书 5 条、DDI 库 1 个、规则 4 条、库覆盖 7 条；"
         "用药侧 4 张处方（已核 4、带线索 4）、DDI 药对 3 对（已核 3、发现 1）；"
-        "编排：状态 needs_human、冲突 2 处、线索 6 条；"
+        "编排：状态 needs_human、冲突 3 处、线索 6 条；"
+        "双岗签核 G1_PENDING→G1_BOTH_SIGNED（单岗不得归档）；"
+        "申诉：六层证据包 6 层、结论「撤销线索」→G1_SIGNED_OVERRIDE；"
         "版本键 2026-03-14→NRDL-2025、2025-12-31→NRDL-2024、2023-06-01 阻断。"
     )
+    print("用例统计（每个测试文件的 def test_ 数）：")
+    for name, count in sorted(_test_counts().items()):
+        print(f"  {name}: {count}")
     return 0
 
 
