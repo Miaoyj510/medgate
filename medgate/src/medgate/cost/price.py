@@ -21,10 +21,11 @@ unit_mismatch / spec_mismatch 这两条是刻意的：医保目录的支付标�
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..models import CatalogEntry, PriceStandard
@@ -37,6 +38,7 @@ PRICE_UNIT_UNKNOWN = "unit_unknown"
 PRICE_UNIT_MISMATCH = "unit_mismatch"
 PRICE_SPEC_MISMATCH = "spec_mismatch"
 PRICE_MISSING_PRICE = "missing_price"
+PRICE_AMBIGUOUS = "ambiguous"
 
 CATEGORY_LIMIT = "限价不符"
 RULE_LIMIT = "COST-LIMIT-003"
@@ -68,6 +70,7 @@ class PriceEvaluation:
             PRICE_UNIT_MISMATCH,
             PRICE_SPEC_MISMATCH,
             PRICE_MISSING_PRICE,
+            PRICE_AMBIGUOUS,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -80,6 +83,14 @@ class PriceEvaluation:
             "reason": self.reason,
             "clue": self.clue,
         }
+
+
+def _priority(region_code: str, region_codes: tuple[str, ...]) -> int:
+    """属地优先级：region_codes 的顺序即优先级（统筹区 > 省 > CN）。"""
+    try:
+        return len(region_codes) - region_codes.index(region_code)
+    except ValueError:
+        return -1
 
 
 def _to_decimal(value: Any) -> Decimal | None:
@@ -107,8 +118,14 @@ def evaluate_price(
     price_version: str | None,
     region_codes: tuple[str, ...] = ("CN",),
     source_ref: str | None = None,
+    day: date | None = None,
 ) -> PriceEvaluation:
-    """判定一条费用明细的限价。"""
+    """判定一条费用明细的限价。
+
+    `day` 取就诊日期（版本键里已有），用于价格行自身的生效区间过滤。
+    """
+    if day is None:
+        day = date.today()
     # 1) 目录限价不公开 → 受控未判定（HB-2），不得估算
     if entry.price_public is False:
         return PriceEvaluation(
@@ -123,9 +140,21 @@ def evaluate_price(
             reason="费用明细缺少单价，限价不可判定（要素缺失）",
         )
 
-    stmt = select(PriceStandard).where(PriceStandard.catalog_entry_id == entry.id)
-    if price_version:
-        stmt = stmt.where(PriceStandard.price_version == price_version)
+    # 没有价格版本就无从判断哪一版适用 → 直接降级，不得当成 known（R2-B2 / R3-B2）
+    if not price_version:
+        return PriceEvaluation(
+            state=PRICE_NO_PRICE_VERSION,
+            line_price=price,
+            reason="未确定适用的价格版本，限价不可判定（降级，不阻断）",
+        )
+
+    stmt = select(PriceStandard).where(
+        PriceStandard.catalog_entry_id == entry.id,
+        PriceStandard.price_version == price_version,
+        # 价格行自身的生效区间必须参与筛选（R2-B2）
+        PriceStandard.effective_from <= day,
+        or_(PriceStandard.effective_to.is_(None), PriceStandard.effective_to >= day),
+    )
     if region_codes:
         stmt = stmt.where(PriceStandard.region_code.in_(region_codes))
     rows = list(session.scalars(stmt).all())
@@ -133,10 +162,27 @@ def evaluate_price(
         return PriceEvaluation(
             state=PRICE_NO_PRICE_VERSION,
             line_price=price,
-            reason="没有适用的价格标准（价格版本或地区不匹配），限价不可判定（降级）",
+            price_version=price_version,
+            reason="该价格版本下没有生效的价格标准，限价不可判定（降级）",
         )
 
-    std = rows[0]
+    # 属地优先级：统筹区 > 省份 > CN；同优先级仍多条 → 多义，不得取任意一条（R3-B2）
+    scored = sorted(
+        ((_priority(r.region_code, region_codes), r) for r in rows),
+        key=lambda x: x[0],
+        reverse=True,
+    )
+    top_priority = scored[0][0]
+    top = [std for prio, std in scored if prio == top_priority]
+    if len(top) > 1:
+        return PriceEvaluation(
+            state=PRICE_AMBIGUOUS,
+            line_price=price,
+            price_version=price_version,
+            unit=top[0].unit,
+            reason="同一属地同日命中多条价格标准，限价不可判定（不得取任意一条）",
+        )
+    std = top[0]
     if std.limit_price is None:
         return PriceEvaluation(
             state=PRICE_NO_PRICE_VERSION,

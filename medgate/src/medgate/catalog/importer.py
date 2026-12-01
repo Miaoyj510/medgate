@@ -210,6 +210,10 @@ def _map_row(raw: dict[str, Any]) -> dict[str, Any]:
             value = ""
         elif isinstance(value, str):
             value = value.strip()
+        elif isinstance(value, datetime):
+            value = value.date()          # Excel 日期单元格：保留日期语义，不要变成 "2026-01-01 00:00:00"
+        elif isinstance(value, date):
+            pass                          # 同上，保留原对象
         elif isinstance(value, float) and value.is_integer():
             value = str(int(value))
         else:
@@ -231,7 +235,8 @@ def _parse_date(value: Any) -> date | None:
             return datetime.strptime(text, "%Y-%m-%d").date()
         except ValueError:
             return None
-    for fmt in ("%Y/%m/%d", "%Y.%m.%d", "%Y年%m月%d日", "%Y-%m-%d"):
+    for fmt in ("%Y/%m/%d", "%Y.%m.%d", "%Y年%m月%d日", "%Y-%m-%d",
+                "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"):
         try:
             return datetime.strptime(text, fmt).date()
         except ValueError:
@@ -379,6 +384,7 @@ def import_catalog(
     report = ImportReport(source=str(path))
     rows = read_rows(path)
     seen: dict[str, int] = {}
+    version_ranges: dict[str, tuple[date, date]] = {}
 
     if Path(path).suffix.lower() in {".xlsx", ".xlsm"}:
         sheets = list_xlsx_sheets(path)
@@ -398,6 +404,18 @@ def import_catalog(
             row["effective_from"] = default_effective_from
         if default_effective_to and not row.get("effective_to"):
             row["effective_to"] = default_effective_to
+
+        # 版本登记要覆盖"文件里出现过的版本"，哪怕该版本的条目全部校验失败：
+        # 否则导入失败 → 版本没进登记表 → 解析器看不见它 → 旧版本被误判为唯一（R2-B3）
+        raw_version = str(row.get("catalog_version") or "").strip()
+        raw_from = _parse_date(row.get("effective_from"))
+        raw_to = _parse_date(row.get("effective_to"))
+        if raw_version and raw_from and raw_to:
+            prev = version_ranges.get(raw_version)
+            if prev is None:
+                version_ranges[raw_version] = (raw_from, raw_to)
+            else:
+                version_ranges[raw_version] = (min(prev[0], raw_from), max(prev[1], raw_to))
 
         issues = validate_row(row, idx)
         report.issues.extend(issues)
@@ -437,7 +455,64 @@ def import_catalog(
             report.updated += 1
             report.by_version[entry.catalog_version] = report.by_version.get(entry.catalog_version, 0) + 1
     session.flush()
+    _register_catalog_versions(session, version_ranges)
     return report
+
+
+def _register_catalog_versions(
+    session: Session, version_ranges: dict[str, tuple[date, date]]
+) -> None:
+    """把目录版本登记到版本登记表（版本解析的权威来源）。
+
+    没有这张表，版本候选只能从"已入库条目"反推——新版本没导进来时，
+    旧版本会被误判成唯一版本并静默放行错版（R2-B3）。
+    条目数为 0 的版本同样要登记：它必须让解析器阻断，而不是当作不存在。
+    """
+    from ..models import CatalogVersion
+
+    for version, (eff_from, eff_to) in version_ranges.items():
+        entry_count = len(
+            session.scalars(
+                select(CatalogEntry).where(CatalogEntry.catalog_version == version)
+            ).all()
+        )
+        row = session.scalars(
+            select(CatalogVersion).where(CatalogVersion.catalog_version == version)
+        ).first()
+        if row is None:
+            session.add(CatalogVersion(
+                catalog_version=version, effective_from=eff_from, effective_to=eff_to,
+                entry_count=entry_count, imported_at=date.today(),
+            ))
+        else:
+            row.effective_from = eff_from
+            row.effective_to = eff_to
+            row.entry_count = entry_count
+            row.imported_at = date.today()
+    session.flush()
+
+
+def _normalize_alias_row(raw: dict[str, Any]) -> dict[str, Any]:
+    """别名行归一：表头走统一映射，值去空白；别名类型缺省为「通用名」，主用标记另取。"""
+    row: dict[str, Any] = {}
+    for key, value in raw.items():
+        name = _normalize_header(key)
+        if name is None:
+            continue
+        if value is None:
+            text = ""
+        elif isinstance(value, str):
+            text = value.strip()
+        elif isinstance(value, datetime):
+            text = value.date().isoformat()
+        elif isinstance(value, date):
+            text = value.isoformat()
+        else:
+            text = str(value).strip()
+        row[name] = text
+    row["alias_type"] = row.get("alias_type", "") or DEFAULT_ALIAS_TYPE
+    row["is_primary"] = row.get("is_primary", "") or row.get("主用映射", "") or "是"
+    return row
 
 
 def import_aliases(path: str | Path, session: Session) -> ImportReport:
@@ -446,7 +521,9 @@ def import_aliases(path: str | Path, session: Session) -> ImportReport:
     · 别名类型归一后再查重与落库（评审 B2：原先查重用原值、落库用归一值，
       缺类型列时二次导入会撞唯一约束）；
     · 表头走统一归一（评审 S13）；
-    · 命中已有别名时真正更新字段（评审 S3）。
+    · 命中已有别名时真正更新字段（评审 S3）；
+    · **主用标记**（评审 R3-B3）：同一别名可映射到多个通用名，用 is_primary 指定主用；
+      导入器不再把缺省类型填成"通用名"，否则"主用"判定会恒真。
     """
     report = ImportReport(source=str(path))
     for idx, raw_row in read_rows(path):
@@ -457,6 +534,7 @@ def import_aliases(path: str | Path, session: Session) -> ImportReport:
         generic_name = row.get("generic_name", "")
         dosage_form = row.get("dosage_form", "")
         spec = row.get("spec", "")
+        is_primary = (row.get("is_primary", "") or "是") not in ("否", "false", "False", "0")
         if not alias_name or not generic_name:
             report.issues.append(RowIssue(idx, "error", "alias_name",
                                           "别名与通用名均为必填", raw_row))
@@ -474,6 +552,7 @@ def import_aliases(path: str | Path, session: Session) -> ImportReport:
             session.add(CatalogAlias(
                 alias_type=alias_type,
                 alias_name=alias_name,
+                is_primary=is_primary,
                 norm_key=norm_key,
                 generic_name=generic_name,
                 dosage_form=dosage_form or None,
@@ -483,6 +562,7 @@ def import_aliases(path: str | Path, session: Session) -> ImportReport:
             report.inserted += 1
         else:
             exists.norm_key = norm_key
+            exists.is_primary = is_primary
             exists.dosage_form = dosage_form or None
             exists.spec = spec or None
             if row.get("source_ref"):
@@ -490,19 +570,6 @@ def import_aliases(path: str | Path, session: Session) -> ImportReport:
             report.updated += 1
     session.flush()
     return report
-
-
-def _normalize_alias_row(raw: dict[str, Any]) -> dict[str, Any]:
-    """别名行归一：表头走统一映射，值去空白，别名类型缺省为「通用名」。"""
-    row: dict[str, Any] = {}
-    for key, value in raw.items():
-        name = _normalize_header(key)
-        if name is None:
-            continue
-        text = "" if value is None else str(value).strip()
-        row[name] = text
-    row["alias_type"] = row.get("alias_type", "") or DEFAULT_ALIAS_TYPE
-    return row
 
 
 def import_codes(path: str | Path, session: Session) -> ImportReport:

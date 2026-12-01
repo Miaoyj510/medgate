@@ -21,7 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..catalog.query import PURPOSE_CLASS, query_catalog
-from ..catalog.version import VersionKey
+from ..catalog.version import VersionKey, assert_resolved
 from ..models import MAPPING_DRUG, CodeMapping, CodeMappingLink
 
 CATEGORY_CODE_INVALID = "编码不符"
@@ -105,13 +105,20 @@ def _valid_at(day: date, start: date | None, end: date | None) -> bool:
 
 def _lookup_code(
     session: Session, code: str, code_system: str | None, day: date
-) -> CodeMapping | None:
+) -> tuple[CodeMapping | None, list[str]]:
+    """查编码库条目，返回 (条目, 命中的编码体系列表)。
+
+    跨体系同码时**不能随便取一条**（R3-B4）：返回全部命中体系，由调用方判歧义。
+    """
     stmt = select(CodeMapping).where(CodeMapping.code == code)
     if code_system:
         stmt = stmt.where(CodeMapping.code_system == code_system)
     rows = list(session.scalars(stmt).all())
     valid = [r for r in rows if _valid_at(day, r.effective_from, r.effective_to)]
-    return valid[0] if valid else None
+    systems = sorted({r.code_system for r in valid})
+    if not valid:
+        return None, systems
+    return valid[0], systems
 
 
 def _lookup_links(
@@ -138,6 +145,8 @@ def review_fee_lines(
     每条明细输出：是否覆盖（covered）、编码类线索、映射到的医保码；
     整体输出覆盖率（覆盖/未判定/原因分布）与映射待办池。
     """
+    # 版本未唯一解析时直接阻断：否则同一把坏钥匙会因"有没有编码"走出两种行为（R3-B5）
+    assert_resolved(version_key)
     day = version_key.service_date
     reviews: list[FeeLineReview] = []
     backlog: list[dict[str, Any]] = []
@@ -148,6 +157,7 @@ def review_fee_lines(
         name = (line.get("name") or "").strip()
         local_code = (line.get("local_code") or "").strip() or None
         given_code = (line.get("code") or "").strip() or None
+        given_system = (line.get("code_system") or "").strip() or None
         line_ref = str(line.get("line_ref") or f"L{index}")
         clues: list[CodingClue] = []
         triple = version_key.version_triple
@@ -155,6 +165,32 @@ def review_fee_lines(
         undetermined: str | None = None
 
         # 1) 医保码来源：直接给出 > 院内码映射
+        link_system: str | None = None
+        if given_code and not given_system:
+            # 明细自带编码但没带体系：跨体系同码时无法判定属于哪套标准 → 不猜（R3-B4）
+            _, hit_systems = _lookup_code(session, given_code, None, day)
+            ambiguous = len(hit_systems) > 1
+            if ambiguous:
+                undetermined = (f"医保编码 {given_code} 同时存在于 "
+                                f"{'、'.join(hit_systems)}，编码体系归属不唯一")
+                reason_text = "编码体系歧义"
+                hint = "确认该编码属于哪个编码体系，并在明细中标注"
+            else:
+                undetermined = "缺少编码体系，无法判断该编码属于哪套编码标准"
+                reason_text = "缺少编码体系"
+                hint = "在费用明细中补录编码体系（药品分类与代码 / 医用耗材 / ICD-10 …）"
+            clues.append(CodingClue(
+                category=CATEGORY_INFO_MISSING, rule_code=RULE_CODE_MISSING,
+                quote=f"医保编码 {given_code} 未标注编码体系"
+                      + (f"（同时命中 {'、'.join(hit_systems)}）" if ambiguous else ""),
+                source_ref="费用明细要素",
+                version_triple=triple, confidence=0.95,
+                undetermined_reason=undetermined,
+                detail={"code": given_code, "name": name, "systems": hit_systems},
+            ))
+            backlog.append({"line_ref": line_ref, "local_code": local_code,
+                            "name": name, "reason": reason_text, "hint": hint})
+            given_code = None
         if given_code:
             mapped_code = given_code
         elif local_code:
@@ -176,6 +212,7 @@ def review_fee_lines(
                 primary = [link for link in links if link.is_primary]
                 if len(primary) == 1:
                     mapped_code = primary[0].code
+                    link_system = primary[0].code_system
                 elif len(primary) > 1:
                     undetermined = f"院内码 {local_code} 存在多个主用映射，未唯一确定"
                     clues.append(CodingClue(
@@ -218,8 +255,25 @@ def review_fee_lines(
 
         # 2) 医保码在编码库中是否有效（编码库月度更新，按就诊日期判定）
         if mapped_code:
-            entry = _lookup_code(session, mapped_code, None, day)
-            if entry is None:
+            entry, hit_systems = _lookup_code(session, mapped_code, link_system, day)
+            if len(hit_systems) > 1:
+                undetermined = undetermined or (
+                    f"医保编码 {mapped_code} 在多个编码体系中同时命中，归属不唯一"
+                )
+                clues.append(CodingClue(
+                    category=CATEGORY_CODE_INVALID, rule_code=RULE_CODE_INVALID,
+                    quote=f"医保编码 {mapped_code} 同时存在于 {'、'.join(hit_systems)}，归属不唯一",
+                    source_ref="code_mapping（编码库）",
+                    version_triple=triple, confidence=0.85,
+                    undetermined_reason=undetermined,
+                    detail={"code": mapped_code, "systems": hit_systems},
+                ))
+                backlog.append({"line_ref": line_ref, "local_code": local_code,
+                                "name": name, "reason": "编码体系歧义",
+                                "hint": "确认该编码属于哪个编码体系，或在明细中标注体系"})
+                mapped_code = None
+                entry = None
+            elif entry is None:
                 undetermined = undetermined or f"医保编码 {mapped_code} 在编码库中无生效版本"
                 clues.append(CodingClue(
                     category=CATEGORY_CODE_INVALID, rule_code=RULE_CODE_INVALID,
@@ -236,7 +290,7 @@ def review_fee_lines(
             else:
                 # 3) 编码与名称一致性：编码库里的名称与明细名称对不上 → 编码不符
                 if name:
-                    code_row = _lookup_code(session, mapped_code, None, day)
+                    code_row, _ = _lookup_code(session, mapped_code, link_system, day)
                     if code_row is not None and code_row.name and code_row.name != name:
                         clues.append(CodingClue(
                             category=CATEGORY_CODE_INVALID, rule_code=RULE_CODE_INVALID,

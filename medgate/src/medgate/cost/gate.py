@@ -17,7 +17,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from ..catalog.query import MATCH_EXACT, PURPOSE_EXISTENCE, query_catalog
-from ..catalog.version import VersionKey
+from ..catalog.version import VersionKey, assert_resolved
 from ..coding.review import review_fee_lines
 from .price import evaluate_price
 from .scope import evaluate_scope
@@ -49,6 +49,8 @@ def run_cost_gate(
     diagnoses: list[dict[str, Any]] | None = None,
 ) -> CostGateResult:
     """对一批费用明细执行闸门一核对（编码 + 支付范围 + 限价）。"""
+    # 版本未唯一解析 → 直接阻断，不进入判定（R3-B5 精神）
+    assert_resolved(version_key)
     diagnoses = diagnoses or []
     coding = review_fee_lines(session, lines, version_key)
     coding_by_ref = {r.line_ref: r for r in coding.lines}
@@ -105,6 +107,7 @@ def run_cost_gate(
                 price_version=version_key.price_version,
                 region_codes=regions,
                 source_ref=entry.source_ref,
+                day=version_key.service_date,
             )
             price_state = price_eval.state
             if price_eval.clue:

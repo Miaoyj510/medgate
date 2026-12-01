@@ -20,6 +20,7 @@ from .coding import CODE_SYSTEMS, CodeMapping
 from .catalog import (
     MAX_LENGTHS,
     CatalogAlias,
+    CatalogVersion,
     CatalogDiff,
     CatalogEntry,
     DrugProtocol,
@@ -39,6 +40,7 @@ __all__ = [
     "CodeMapping",
     "MAX_LENGTHS",
     "CatalogAlias",
+    "CatalogVersion",
     "CatalogDiff",
     "CatalogEntry",
     "DrugProtocol",

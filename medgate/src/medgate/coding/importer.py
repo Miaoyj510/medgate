@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -32,10 +33,28 @@ TYPE_DIAGNOSIS = "诊断"
 TYPE_SERVICE = "服务项目"
 
 
-def _flat(raw: dict[str, Any]) -> dict[str, str]:
-    out: dict[str, str] = {}
+KNOWN_COLUMNS = {
+    "映射类型", "院内编码", "院内名称", "医保编码体系", "医保编码", "医保名称",
+    "要素标签", "旧项目编码", "价格版本", "主用映射", "生效日期", "失效日期", "来源",
+}
+
+
+def _flat(raw: dict[str, Any]) -> dict[str, Any]:
+    """按原表头取值；**日期对象保留原样**（Excel 日期单元格不能被 str() 成
+    "2026-01-01 00:00:00"，否则后面的日期解析会整批失败，R2-B1）。"""
+    out: dict[str, Any] = {}
     for key, value in raw.items():
-        out[str(key).strip()] = "" if value is None else str(value).strip()
+        name = str(key).strip()
+        if value is None:
+            out[name] = ""
+        elif isinstance(value, str):
+            out[name] = value.strip()
+        elif isinstance(value, datetime):
+            out[name] = value.date()
+        elif isinstance(value, date):
+            out[name] = value
+        else:
+            out[name] = str(value).strip()
     return out
 
 
@@ -45,11 +64,19 @@ def import_code_links(path: str | Path, session: Session) -> ImportReport:
     for idx, raw_row in read_rows(path):
         report.total_rows += 1
         row = _flat(raw_row)
+        unknown = sorted(k for k in row if k and k not in KNOWN_COLUMNS)
+        if unknown:
+            # 表头写错（如「医保代码」）现在会静默导入空值，报告却一切正常（R3-B6）
+            report.issues.append(RowIssue(
+                idx, "warning", "unknown_columns",
+                f"未识别的列（已忽略）：{'、'.join(unknown)}", raw_row,
+            ))
         mapping_type = row.get("映射类型") or ""
         local_code = row.get("院内编码") or ""
         local_name = row.get("院内名称") or ""
         code_system = row.get("医保编码体系") or ""
         code = row.get("医保编码") or ""
+        std_name = row.get("医保名称") or ""      # 医保标准名，不能拿院内名顶包（R3-B6）
         scope_tags = row.get("要素标签") or ""
         old_code = row.get("旧项目编码") or ""
         price_version = row.get("价格版本") or ""
@@ -116,7 +143,7 @@ def import_code_links(path: str | Path, session: Session) -> ImportReport:
             if exists is None:
                 session.add(DiagnosisMapping(
                     local_code=local_code, local_name=local_name or None,
-                    icd_code=code, icd_name=local_name or None,
+                    icd_code=code, icd_name=std_name or None,
                     scope_tags=scope_tags or None,
                     effective_from=eff_from, effective_to=eff_to,
                     source_ref=source_ref or None,
@@ -124,6 +151,7 @@ def import_code_links(path: str | Path, session: Session) -> ImportReport:
                 report.inserted += 1
             else:
                 exists.local_name = local_name or None
+                exists.icd_name = std_name or None
                 exists.scope_tags = scope_tags or None
                 exists.effective_to = eff_to
                 if source_ref:
@@ -140,7 +168,7 @@ def import_code_links(path: str | Path, session: Session) -> ImportReport:
             if exists is None:
                 session.add(ServiceItemMapping(
                     local_code=local_code, local_name=local_name or None,
-                    service_code=code, service_name=local_name or None,
+                    service_code=code, service_name=std_name or None,
                     old_service_code=old_code or None, price_version=price_version or None,
                     effective_from=eff_from, effective_to=eff_to,
                     source_ref=source_ref or None,
@@ -148,6 +176,7 @@ def import_code_links(path: str | Path, session: Session) -> ImportReport:
                 report.inserted += 1
             else:
                 exists.local_name = local_name or None
+                exists.service_name = std_name or None
                 exists.old_service_code = old_code or None
                 exists.price_version = price_version or None
                 exists.effective_to = eff_to

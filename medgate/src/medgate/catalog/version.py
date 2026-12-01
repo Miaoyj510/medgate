@@ -5,9 +5,13 @@
 版本错用率是零容忍硬指标（NFR-03）。
 
 三个轴：
-  · 省份（含统筹区）→ 决定地方结算规则、地方增补规则、省定价格
-  · 就诊日期       → 决定目录版本、价格版本、规则生效区间
-  · 年度           → 目录 / 编码 / 价格 / 分组各自的版本号
+  · 省份（含统筹区）→ 属地价格与地方规则
+  · 就诊日期       → 目录 / 价格 / 编码各自的有效区间
+  · 年度（版本号） → 目录版本、编码库版本、价格版本
+
+**目录版本的权威来源是版本登记表 `catalog_version`**（增量 1.3 评审 R2-B3）：
+候选版本不能从「已入库条目」反推——新版本没导进来时，反推会把旧版本判成唯一
+版本并静默放行错版。登记了但条目数为 0 的版本同样阻断（导入失败必须被看见）。
 """
 
 from __future__ import annotations
@@ -15,10 +19,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
-from sqlalchemy import distinct, select
+from sqlalchemy import distinct, or_, select
 from sqlalchemy.orm import Session
 
-from ..models import CatalogEntry, CodeMapping, PriceStandard
+from ..models import CatalogEntry, CatalogVersion, CodeMapping, PriceStandard
 
 
 class VersionBlockedError(Exception):
@@ -42,7 +46,10 @@ class VersionKey:
     service_date: date
     catalog_version: str | None = None
     catalog_candidates: tuple[str, ...] = ()
+    catalog_effective_from: date | None = None
+    catalog_effective_to: date | None = None
     code_version: str | None = None
+    code_versions: tuple[tuple[str, str], ...] = ()
     price_version: str | None = None
     price_regions: tuple[str, ...] = ()
     grouping_version: str | None = None
@@ -52,10 +59,16 @@ class VersionKey:
 
     @property
     def version_triple(self) -> str:
-        """版本三元组：生效起 ~ 生效止 @ 版本号（写入线索证据链）。"""
+        """版本三元组：`目录版本生效起~目录版本生效止@目录版本号`。
+
+        两个日期取**目录版本自身的有效区间**（不是就诊日期）：条目窗口被后续导入
+        更新后，三元组必须能看出变化，否则回放时发现不了版本漂移（R2-S6）。
+        """
         if not self.catalog_version:
             return "UNRESOLVED"
-        return f"{self.service_date.isoformat()}~{self.service_date.isoformat()}@{self.catalog_version}"
+        start = self.catalog_effective_from.isoformat() if self.catalog_effective_from else "?"
+        end = self.catalog_effective_to.isoformat() if self.catalog_effective_to else "?"
+        return f"{start}~{end}@{self.catalog_version}"
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -64,7 +77,12 @@ class VersionKey:
             "service_date": self.service_date.isoformat(),
             "catalog_version": self.catalog_version,
             "catalog_candidates": list(self.catalog_candidates),
+            "catalog_effective_from": self.catalog_effective_from.isoformat()
+            if self.catalog_effective_from else None,
+            "catalog_effective_to": self.catalog_effective_to.isoformat()
+            if self.catalog_effective_to else None,
             "code_version": self.code_version,
+            "code_versions": [list(x) for x in self.code_versions],
             "price_version": self.price_version,
             "price_regions": list(self.price_regions),
             "grouping_version": self.grouping_version,
@@ -90,12 +108,24 @@ def _to_date(value: date | str) -> date:
     if isinstance(value, date):
         return value
     text = str(value).strip()
-    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y年%m月%d日"):
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y年%m月%d日",
+                "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"):
         try:
             return datetime.strptime(text, fmt).date()
         except ValueError:
             continue
     raise ValueError(f"就诊日期无法解析：{value!r}")
+
+
+def _region_priority(region_code: str, province: str, city: str) -> int:
+    """属地优先级：统筹区 > 省份 > CN。"""
+    if region_code == city and city:
+        return 2
+    if region_code == province and province:
+        return 1
+    if region_code == "CN":
+        return 0
+    return -1
 
 
 def resolve_version_key(
@@ -105,42 +135,27 @@ def resolve_version_key(
 ) -> VersionKey:
     """解析版本键。
 
-    目录版本必须唯一：0 个候选（该日期无生效目录）与多个候选（换版过渡期）
-    都是 **HB-1 硬阻断**。价格版本缺失只标降级（限价判定降为不可判定，不阻断整件）。
+    目录版本必须唯一：0 个候选（该日期无生效版本）、多个候选（换版过渡期或数据重叠）、
+    以及"版本在册但条目数为 0"（导入失败）都是 **HB-1 硬阻断**。
+    价格版本缺失/多义只标降级（限价判定转为不可判定，不阻断整件）。
     """
     province, city = parse_region(region)
     day = _to_date(service_date)
 
-    candidates = tuple(
-        sorted(
-            session.scalars(
-                select(distinct(CatalogEntry.catalog_version)).where(
-                    CatalogEntry.effective_from <= day,
-                    CatalogEntry.effective_to >= day,
-                )
-            ).all()
-        )
-    )
-
     degraded: list[str] = []
 
-    catalog_version: str | None = None
-    blocked_reason: str | None = None
-    if not candidates:
-        blocked_reason = f"就诊日期 {day.isoformat()} 没有任何生效的医保目录版本"
-    elif len(candidates) > 1:
-        blocked_reason = f"目录版本不唯一：{'、'.join(candidates)}（换版过渡期或数据重叠）"
-    else:
-        catalog_version = candidates[0]
-
-    code_version = _resolve_code_version(session, day)
-    if code_version is None:
+    catalog_version, candidates, reason, cat_from, cat_to = _resolve_catalog_version(session, day)
+    code_version, code_versions = _resolve_code_versions(session, day)
+    if not code_versions:
         degraded.append("编码库版本缺失")
-
-    price_version, price_regions = _resolve_price_version(session, day, province, city)
+    price_version, price_regions, price_ambiguous = _resolve_price_version(
+        session, day, province, city
+    )
     if price_version is None:
-        degraded.append("价格版本缺失：限价判定将降级为不可判定")
-
+        degraded.append(
+            "价格版本多义：同一属地同日命中多个价格版本" if price_ambiguous
+            else "价格版本缺失：限价判定将降级为不可判定"
+        )
     degraded.append("DRG/DIP 分组版本尚未接入（住院侧分组一致性判定不可用）")
 
     return VersionKey(
@@ -149,51 +164,126 @@ def resolve_version_key(
         service_date=day,
         catalog_version=catalog_version,
         catalog_candidates=candidates,
+        catalog_effective_from=cat_from,
+        catalog_effective_to=cat_to,
         code_version=code_version,
+        code_versions=code_versions,
         price_version=price_version,
         price_regions=price_regions,
         grouping_version=None,
-        resolved=blocked_reason is None,
-        blocked_reason=blocked_reason,
+        resolved=reason is None,
+        blocked_reason=reason,
         degraded_flags=tuple(degraded),
     )
 
 
-def _resolve_code_version(session: Session, day: date) -> str | None:
-    """编码库版本：月度更新，取就诊日期当时生效的最新一版。"""
+def _resolve_catalog_version(
+    session: Session, day: date
+) -> tuple[str | None, tuple[str, ...], str | None, date | None, date | None]:
+    """目录版本：以版本登记表为权威，并交叉核对条目里出现的版本。"""
+    registered = {
+        v.catalog_version: v
+        for v in session.scalars(select(CatalogVersion)).all()
+    }
+    from_registry = tuple(sorted(
+        v.catalog_version for v in registered.values()
+        if v.effective_from <= day <= v.effective_to
+    ))
+    from_entries = tuple(sorted(set(
+        session.scalars(
+            select(distinct(CatalogEntry.catalog_version)).where(
+                CatalogEntry.effective_from <= day,
+                CatalogEntry.effective_to >= day,
+            )
+        ).all()
+    )))
+    candidates = tuple(sorted(set(from_registry) | set(from_entries)))
+
+    if not candidates:
+        return None, (), f"就诊日期 {day.isoformat()} 没有任何生效的医保目录版本", None, None
+    if len(candidates) > 1:
+        return None, candidates, (
+            f"目录版本不唯一：{'、'.join(candidates)}（换版过渡期或数据重叠）"
+        ), None, None
+
+    version = candidates[0]
+    row = registered.get(version)
+    if row is None:
+        return version, candidates, (
+            f"目录版本 {version} 未登记在版本登记表中，版本事实不可核验（请重新导入该版本）"
+        ), None, None
+    if row.entry_count <= 0:
+        return None, candidates, (
+            f"目录版本 {version} 已登记但条目数为 0（导入未成功），不得放行"
+        ), row.effective_from, row.effective_to
+    return version, candidates, None, row.effective_from, row.effective_to
+
+
+def _resolve_code_versions(session: Session, day: date) -> tuple[str | None, tuple[tuple[str, str], ...]]:
+    """编码库版本：**按编码体系分别取版**，且必须落在有效区间内。
+
+    五大编码库（药品分类与代码 / 医用耗材 / ICD-10 / ICD-9-CM3 / 医疗服务项目）
+    月度更新且各自独立，不能拿一个日期当"编码版本"（R2-B4）。
+    """
     rows = session.execute(
-        select(distinct(CodeMapping.effective_from))
-        .where(CodeMapping.effective_from <= day)
-        .order_by(CodeMapping.effective_from.desc())
-        .limit(1)
+        select(CodeMapping.code_system, CodeMapping.effective_from, CodeMapping.effective_to)
     ).all()
-    if not rows:
-        return None
-    return str(rows[0][0])
+    best: dict[str, date] = {}
+    for code_system, eff_from, eff_to in rows:
+        if eff_from > day:
+            continue
+        if eff_to is not None and eff_to < day:
+            continue          # 已过期：不能当作现行版本
+        if code_system not in best or eff_from > best[code_system]:
+            best[code_system] = eff_from
+    versions = tuple(sorted((k, v.isoformat()) for k, v in best.items()))
+    summary = max(best.values(), default=None)
+    return (summary.isoformat() if summary else None), versions
 
 
 def _resolve_price_version(
     session: Session, day: date, province: str, city: str
-) -> tuple[str | None, tuple[str, ...]]:
-    """价格版本：按省份或统筹区取；找不到则返回空（限价判定降级为不可判定）。"""
+) -> tuple[str | None, tuple[str, ...], bool]:
+    """价格版本：按**价格行自身的生效区间**过滤，并按属地优先级排序。
+
+    返回 (版本号, 属地集合, 是否多义)。多义（同一优先级命中多个版本）时返回
+    None —— 不得随便取一条（R2-B2 / R3-B2）。
+    """
     rows = session.execute(
-        select(PriceStandard.price_version, PriceStandard.region_code)
+        select(PriceStandard, CatalogEntry)
         .join(CatalogEntry, CatalogEntry.id == PriceStandard.catalog_entry_id)
         .where(
             CatalogEntry.effective_from <= day,
             CatalogEntry.effective_to >= day,
-            PriceStandard.region_code.in_([province, city, "CN"]),
+            PriceStandard.effective_from <= day,
+            or_(PriceStandard.effective_to.is_(None), PriceStandard.effective_to >= day),
         )
     ).all()
     if not rows:
-        return None, ()
-    versions = {row[0] for row in rows}
-    regions = {row[1] for row in rows}
-    return (sorted(versions)[-1] if len(versions) == 1 else None, tuple(sorted(regions)))
+        return None, (), False
+
+    scored = []
+    for std, entry in rows:
+        prio = _region_priority(std.region_code, province, city)
+        if prio < 0:
+            continue
+        scored.append((prio, std.effective_from or date.min, std.price_version,
+                       std.region_code))
+    if not scored:
+        return None, (), False
+
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    top_prio = scored[0][0]
+    top = [x for x in scored if x[0] == top_prio]
+    versions = {x[2] for x in top}
+    regions = tuple(sorted({x[3] for x in scored}))
+    if len(versions) > 1:
+        return None, regions, True
+    return scored[0][2], regions, False
 
 
 def assert_resolved(key: VersionKey) -> VersionKey:
-    """版本不可唯一解析时抛 HB-1 异常（受理入口调用）。"""
+    """版本不可唯一解析时抛 HB-1 异常（受理入口与各判定模块都要调用）。"""
     if not key.resolved:
         raise VersionBlockedError(key.blocked_reason or "版本无法解析", key.catalog_candidates)
     return key

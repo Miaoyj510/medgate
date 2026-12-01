@@ -1,6 +1,5 @@
 import shutil
 import uuid
-from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -15,9 +14,13 @@ from medgate.catalog import (
     PURPOSE_REIMBURSEMENT_SCOPE,
     query_catalog,
 )
-from medgate.catalog.importer import import_aliases, import_catalog, import_codes
+from medgate.catalog.importer import (
+    import_aliases,
+    import_catalog,
+    import_codes,
+    import_price_standards,
+)
 from medgate.catalog.version import resolve_version_key
-from medgate.models import CatalogEntry, PriceStandard
 
 SEED_DIR = Path(__file__).resolve().parent.parent / "seed"
 SAMPLE = SEED_DIR / "catalog_sample.csv"
@@ -39,6 +42,7 @@ def session(monkeypatch):
             import_catalog(SAMPLE, s)
             import_codes(CODES, s)
             import_aliases(ALIASES, s)
+            import_price_standards(SEED_DIR / "price_sample.csv", s)
             yield s
     finally:
         db.dispose_engine()
@@ -122,17 +126,8 @@ def test_purpose_reimbursement_scope_returns_restriction(session):
 
 def test_purpose_limit_price_uses_price_standard(session):
     """限价以 price_standard 为准（Q1 裁决），不读目录条目的暂存字段。"""
-    entry = session.query(CatalogEntry).filter(
-        CatalogEntry.generic_name == "二甲双胍缓释片",
-        CatalogEntry.catalog_version == "NRDL-2025",
-    ).one()
-    session.add(PriceStandard(
-        catalog_entry_id=entry.id, price_version="2026Q1", region_code="江西",
-        limit_price=Decimal("0.4200"),
-    ))
-    session.flush()
     key = _key(session)
-    key = key.__class__(**{**key.__dict__, "price_version": "2026Q1"})
+    assert key.price_version == "2026Q1"
     result = query_catalog(session, name="二甲双胍缓释片", spec="0.5g",
                            purpose=PURPOSE_LIMIT_PRICE, version_key=key)
     assert result.limit_price_state == "known"
@@ -149,8 +144,8 @@ def test_limit_price_not_public_is_undetermined_not_estimated(session):
 
 
 def test_missing_price_version_degrades_without_blocking(session):
-    """没有价格版本 → 降级为不可判定，但查询本身仍然返回命中（不阻断整件）。"""
-    result = query_catalog(session, name="二甲双胍缓释片", spec="0.5g",
+    """该药品没有价格标准行 → 降级为不可判定，但查询本身仍然返回命中（不阻断整件）。"""
+    result = query_catalog(session, name="盐酸二甲双胍片", spec="0.5g",
                            purpose=PURPOSE_LIMIT_PRICE, version_key=_key(session))
     assert result.found is True
     assert result.limit_price_state == "no_price_version"

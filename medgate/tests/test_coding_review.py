@@ -58,7 +58,8 @@ def test_mapped_and_valid_line_is_covered(session):
 
 
 def test_code_not_in_library_is_invalid(session):
-    lines = [{"line_ref": "L1", "code": "Z999999", "name": "某药", "price": 1.0}]
+    lines = [{"line_ref": "L1", "code": "Z999999", "code_system": "药品分类与代码",
+              "name": "某药", "price": 1.0}]
     result = review_fee_lines(session, lines, _key(session))
     line = result.lines[0]
     assert line.covered is False
@@ -136,7 +137,7 @@ def test_mapping_import_rejects_unknown_type(session):
     )
     report = import_code_links(path, session)
     assert report.invalid == 1
-    assert report.issues[0].field == "映射类型"
+    assert "映射类型" in {i.field for i in report.issues}
 
 
 def test_mapping_import_is_idempotent(session):
@@ -149,7 +150,8 @@ def test_mapping_import_is_idempotent(session):
 
 def test_code_name_mismatch_is_invalid(session):
     """编码与明细名称对不上 → 编码不符（不能只看编码在不在库）。"""
-    lines = [{"line_ref": "L1", "code": "Z200701", "name": "二甲双胍缓释片", "price": 0.42}]
+    lines = [{"line_ref": "L1", "code": "Z200701", "code_system": "药品分类与代码",
+              "name": "二甲双胍缓释片", "price": 0.42}]
     result = review_fee_lines(session, lines, _key(session))
     line = result.lines[0]
     assert line.covered is False

@@ -130,7 +130,8 @@ def test_assert_resolved_passes_when_resolved(session):
 
 def test_version_triple_format(session):
     key = resolve_version_key(session, "江西-南昌", "2026-03-14")
-    assert key.version_triple == "2026-03-14~2026-03-14@NRDL-2025"
+    # 三元组里的两个日期是**目录版本自身的有效区间**，不是就诊日期（R2-S6）
+    assert key.version_triple == "2026-01-01~2026-12-31@NRDL-2025"
 
 
 def test_invalid_date_raises(session):

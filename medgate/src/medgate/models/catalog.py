@@ -24,7 +24,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import Boolean, Date, ForeignKey, Index, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base
@@ -39,6 +39,32 @@ MAX_LENGTHS: dict[str, int] = {
     "protocol_period": 32,
     "source_ref": 256,
 }
+
+
+class CatalogVersion(Base):
+    """目录版本登记表（增量 1.3 评审 R2-B3 的权威来源）。
+
+    目录版本候选**不能从"已入库条目"反推**——新版本没导进去时，反推会把旧版
+    判成唯一，从而静默放行错版。本表登记"某个目录版本在这个区间内有效"这一事实，
+    版本解析以本表为准：
+
+      · 区间重叠 → HB-1 硬阻断（换版过渡期必须人工指定）
+      · 登记了但 entry_count = 0 → HB-1 硬阻断（版本在册但一条都没导进来）
+    """
+
+    __tablename__ = "catalog_version"
+    __table_args__ = (
+        UniqueConstraint("catalog_version", name="uq_catalog_version"),
+        Index("ix_catalog_version_range", "effective_from", "effective_to"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    catalog_version: Mapped[str] = mapped_column(String(32))
+    effective_from: Mapped[date] = mapped_column(Date)
+    effective_to: Mapped[date] = mapped_column(Date)
+    source_ref: Mapped[str | None] = mapped_column(String(256))
+    entry_count: Mapped[int] = mapped_column(Integer, default=0)
+    imported_at: Mapped[date | None] = mapped_column(Date)
 
 
 class CatalogEntry(Base):
@@ -87,6 +113,7 @@ class CatalogAlias(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     alias_type: Mapped[str] = mapped_column(String(32))   # 通用名 / 商品名 / 院内名
     alias_name: Mapped[str] = mapped_column(String(128))
+    is_primary: Mapped[bool] = mapped_column(Boolean, default=True)  # 主用别名
     norm_key: Mapped[str] = mapped_column(String(160))    # 归一后的匹配键
     generic_name: Mapped[str] = mapped_column(String(128))
     dosage_form: Mapped[str | None] = mapped_column(String(64))

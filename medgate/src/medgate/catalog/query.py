@@ -14,9 +14,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..models import CatalogAlias, CatalogEntry, PriceStandard
@@ -99,18 +100,26 @@ class CatalogQueryResult:
         }
 
 
-def resolve_alias(session: Session, name: str) -> tuple[str | None, str | None, str | None]:
-    """名称归一：把院内名/商品名映射到 (通用名, 剂型, 规格)。
+def resolve_alias(
+    session: Session, name: str
+) -> tuple[str | None, str | None, str | None, list[CatalogAlias]]:
+    """名称归一：把院内名/商品名映射到 (通用名, 剂型, 规格, 候选集)。
 
-    映射不唯一时返回第一个主用映射并把候选交给调用方；映射不到返回 (None, None, None)。
+    **不静默取第一条**（R3-B3）：候选多于一条且没有唯一主用项时，
+    调用方必须按"归一不唯一"处理，交人工确认。
     """
-    rows = session.scalars(
-        select(CatalogAlias).where(CatalogAlias.alias_name == name).order_by(CatalogAlias.id)
-    ).all()
+    rows = list(
+        session.scalars(
+            select(CatalogAlias).where(CatalogAlias.alias_name == name).order_by(CatalogAlias.id)
+        ).all()
+    )
     if not rows:
-        return None, None, None
-    primary = next((r for r in rows if r.alias_type in ("通用名", "商品名", "院内名")), rows[0])
-    return primary.generic_name, primary.dosage_form, primary.spec
+        return None, None, None, []
+    primary = [r for r in rows if r.is_primary]
+    chosen = primary[0] if len(primary) == 1 else (rows[0] if len(rows) == 1 else None)
+    if chosen is None:
+        return None, None, None, rows
+    return chosen.generic_name, chosen.dosage_form, chosen.spec, rows
 
 
 def query_catalog(
@@ -137,20 +146,23 @@ def query_catalog(
 
     catalog_version = version_key.catalog_version
     query_name = (name or "").strip()
-    alias_used: tuple[str, str | None] | None = None
+    alias_used: tuple[str, str] | None = None   # (别名类型, 别名文本)
     dosage_form: str | None = None
+    alias_ambiguous: list[CatalogAlias] = []
 
-    entries = _entries_of(session, catalog_version, query_name)
+    entries = _entries_of(session, catalog_version, query_name, version_key.service_date)
     if not entries and allow_alias:
-        generic, form, alias_spec = resolve_alias(session, query_name)
+        generic, form, alias_spec, candidates = resolve_alias(session, query_name)
         if generic:
-            entries = _entries_of(session, catalog_version, generic)
+            entries = _entries_of(session, catalog_version, generic, version_key.service_date)
             if entries:
-                alias_used = (query_name, alias_spec)
+                alias_used = ("别名", query_name)
                 query_name = generic
                 dosage_form = form
                 if spec is None and alias_spec:
                     spec = alias_spec
+        elif candidates:
+            alias_ambiguous = candidates
 
     # 1) 精确命中：通用名 + 剂型 + 规格
     exact: list[CatalogEntry] = []
@@ -164,7 +176,13 @@ def query_catalog(
         else:
             candidates.append(entry)
 
-    if exact:
+    if alias_ambiguous:
+        # 名称归一不唯一：不得静默取第一条（R3-B3）
+        match_type = MATCH_CANDIDATE
+        matched = []
+        reason = ("名称归一不唯一：同一别名对应多个目录条目"
+                  f"（{'、'.join(sorted({c.generic_name + '/' + (c.spec or '') for c in alias_ambiguous}))}），需人工确认")
+    elif exact:
         match_type = MATCH_EXACT
         matched = exact
         reason = None
@@ -190,12 +208,12 @@ def query_catalog(
             CatalogMatch(e, MATCH_EXACT,
                         "通用名+剂型+规格" if spec else "通用名（该版本下唯一）",
                         alias_used[0] if alias_used else None,
-                        alias_used[0] if alias_used else None)
+                        alias_used[1] if alias_used else None)
             for e in matched
         ),
         candidates=tuple(
             CatalogMatch(e, MATCH_CANDIDATE, "通用名", alias_used[0] if alias_used else None,
-                        alias_used[0] if alias_used else None)
+                        alias_used[1] if alias_used else None)
             for e in candidates
         ),
         undetermined_reason=reason,
@@ -210,13 +228,28 @@ def query_catalog(
     return result
 
 
-def _entries_of(session: Session, catalog_version: str | None, generic_name: str) -> list[CatalogEntry]:
+def _entries_of(
+    session: Session,
+    catalog_version: str | None,
+    generic_name: str,
+    service_date: date | None = None,
+) -> list[CatalogEntry]:
+    """按版本 + 通用名取条目，**并按条目自身的生效区间过滤**（R3-B1）。
+
+    不加区间过滤时，已失效条目仍会被判成"在目录内"——模型里明明有
+    effective_from/effective_to，查询却不用，等于留着一个会骗人的字段。
+    """
     if not catalog_version or not generic_name:
         return []
     stmt = select(CatalogEntry).where(
         CatalogEntry.catalog_version == catalog_version,
         CatalogEntry.generic_name == generic_name,
     )
+    if service_date is not None:
+        stmt = stmt.where(
+            CatalogEntry.effective_from <= service_date,
+            or_(CatalogEntry.effective_to.is_(None), CatalogEntry.effective_to >= service_date),
+        )
     return list(session.scalars(stmt).all())
 
 
@@ -241,37 +274,67 @@ def _with_limit_price(
 ) -> CatalogQueryResult:
     """限价取自 price_standard（Q1 裁决：目录条目上的 limit_price 只是导入暂存位）。
 
-    三种状态：
-      known       —— 取到该条目在该价格版本/属地的限价
-      not_public  —— 目录限价不公开 → 输出「限价不可判定」，不估算
-      no_price_version —— 没有匹配的价格版本 → 同样不可判定（属降级，不阻断）
+    四种状态：
+      known           —— 命中唯一一条适用价格标准
+      not_public      —— 目录限价不公开 → 「限价不可判定」，不估算
+      no_price_version—— 没有适用的价格版本 / 命中多义 → 降级未判定
+    价格行自身的生效区间与属地优先级都必须参与筛选（R2-B2 / R3-B2）。
     """
     price_version = version_key.price_version
-    regions = [version_key.province, version_key.region, "CN"]
-    stmt = select(PriceStandard).where(
-        PriceStandard.catalog_entry_id == entry.id,
-        PriceStandard.region_code.in_(regions),
-    )
+    stmt = select(PriceStandard).where(PriceStandard.catalog_entry_id == entry.id)
     if price_version:
         stmt = stmt.where(PriceStandard.price_version == price_version)
+    stmt = stmt.where(
+        PriceStandard.effective_from <= version_key.service_date,
+        or_(PriceStandard.effective_to.is_(None),
+            PriceStandard.effective_to >= version_key.service_date),
+    )
     rows = list(session.scalars(stmt).all())
 
     if not entry.price_public:
-        # 目录明确不公开限价 → 无论有没有价格版本行，都只能判「限价不可判定」
         state = "not_public"
         reason = "目录限价不公开，限价不可判定（不估算）"
         price = None
+    elif not price_version:
+        state = "no_price_version"
+        reason = "未确定适用的价格版本，限价不可判定（降级，不阻断）"
+        price = None
     elif not rows:
         state = "no_price_version"
-        reason = "未匹配到适用的价格版本，限价不可判定（降级，不阻断）"
+        reason = "该价格版本下没有生效的价格标准，限价不可判定（降级，不阻断）"
         price = None
     else:
-        state = "known"
-        reason = None
-        price = str(rows[0].limit_price) if rows[0].limit_price is not None else None
-        if price is None:
+        # 属地优先级：统筹区 > 省份 > CN；同优先级多条 → 多义，不得取任意一条
+        def prio(region_code: str) -> int:
+            if region_code == version_key.region and version_key.region:
+                return 2
+            if region_code == version_key.province and version_key.province:
+                return 1
+            if region_code == "CN":
+                return 0
+            return -1
+
+        scored = sorted(
+            ((prio(r.region_code), r.effective_from or date.min, r) for r in rows),
+            key=lambda x: (x[0], x[1]),
+            reverse=True,
+        )
+        top_prio = scored[0][0]
+        top = [x for x in scored if x[0] == top_prio]
+        if len(top) > 1:
             state = "no_price_version"
-            reason = "价格版本缺少限价数值，限价不可判定"
+            reason = "同一属地同日命中多条价格标准，限价不可判定（不得取任意一条）"
+            price = None
+        else:
+            chosen = top[0][2]
+            if chosen.limit_price is None:
+                state = "no_price_version"
+                reason = "价格标准缺少数值，限价不可判定（降级）"
+                price = None
+            else:
+                state = "known"
+                reason = None
+                price = str(chosen.limit_price)
 
     return CatalogQueryResult(
         purpose=result.purpose,
@@ -282,5 +345,5 @@ def _with_limit_price(
         undetermined_reason=reason,
         limit_price=price,
         limit_price_state=state,
-        version_key=version_key,
+        version_key=result.version_key,
     )
