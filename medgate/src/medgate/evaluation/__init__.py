@@ -4,12 +4,25 @@ from .adversarial import (
     cross_domain_probe,
     run_adversarial_suite,
 )
+from .gold import (
+    AnnotationFile,
+    apply_external_gold,
+    compare_annotations,
+    gold_report,
+    import_annotations,
+)
 from .runner import (
     SampleOutcome,
     evaluate_sample,
     run_offline_evaluation,
 )
 from .shadow import run_shadow, shadow_summary
+from .scale import (
+    LAYER_TARGETS,
+    GeneratedSample,
+    audit_samples,
+    build_layered_evaluation_set,
+)
 from .synth import (
     LAYERS,
     EvalSample,
@@ -20,9 +33,18 @@ from .synth import (
 
 __all__ = [
     "LAYERS",
+    "LAYER_TARGETS",
+    "AnnotationFile",
     "EvalSample",
+    "GeneratedSample",
     "SampleOutcome",
+    "apply_external_gold",
+    "audit_samples",
     "build_evaluation_set",
+    "build_layered_evaluation_set",
+    "compare_annotations",
+    "gold_report",
+    "import_annotations",
     "cross_domain_probe",
     "evaluate_sample",
     "export_dataset",

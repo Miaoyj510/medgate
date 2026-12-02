@@ -458,6 +458,46 @@ def evaluate_prescription(
 
     # --- 剂量异常：口径必须明确、单位必须可比（R5-B4 / R5-Q2）---
     states["dose"] = DOSE_UNKNOWN
+
+    # 疗程维度**独立判定**（FR-DRUG-01：剂量异常含超剂量/频次/疗程）。
+    #
+    # 此前疗程检查被塞在"剂量单位可比"的 else 分支里，于是：
+    # 剂量单位缺失或不可比时，**疗程超限整条线索一起消失**——
+    # 而疗程是独立维度（天数 vs 天数），根本不需要剂量单位可比。
+    # 探针实证：注射用重组人干扰素（说明书未登记剂量上限与单位，只登记疗程上限）
+    # 处方疗程 190 天 > 上限 180 天，判出的是「剂量单位缺失，未判定」，
+    # 疗程超限这条**违规线索被吞掉**——违规线索被降级逻辑吃掉，是最坏的一类缺陷。
+    duration_days = prescription.get("duration_days")
+    if duration_days is not None and label.max_duration_days is not None:
+        try:
+            duration_value = int(duration_days)
+        except (TypeError, ValueError):
+            duration_value = None
+        if duration_value is not None and duration_value > label.max_duration_days:
+            states["duration"] = "over"
+            clues.append({
+                "category": DRUG_DOSE,
+                "rule_code": RULE_DOSE,
+                "group": GROUP_VIOLATION,
+                "subject_type": SUBJECT_PRESCRIPTION,
+                "subject_ref": rx_ref,
+                "quote": _quote(
+                    label.dosage_text, ("疗程", "不超过", "日", "周")) or "",
+                "source_ref": f"drug_label.dosage_and_administration（说明书 {label.version}）",
+                "version_triple": triple,
+                "confidence": 0.9,
+                "undetermined_reason": None,
+                "detail": {
+                    "name": name,
+                    "generic_name": lookup.generic_name,
+                    "dose_dimension": "duration",
+                    "duration_days": duration_value,
+                    "max_duration_days": label.max_duration_days,
+                    "label_version": label.version,
+                    "field": "dosage_and_administration",
+                },
+            })
+
     if dose is None:
         reasons.append("处方缺少剂量，剂量未判定")
     elif dose_basis not in (DOSE_BASIS_DAILY, DOSE_BASIS_SINGLE):
@@ -496,37 +536,6 @@ def evaluate_prescription(
                 reasons.append(
                     "处方为单次剂量，但说明书未登记单次最大剂量、处方也未给频次，无法换算日总量"
                 )
-        # 疗程维度（FR-DRUG-01：剂量异常含超剂量/频次/疗程）
-        duration_days = prescription.get("duration_days")
-        if duration_days is not None and label.max_duration_days is not None:
-            try:
-                duration_value = int(duration_days)
-            except (TypeError, ValueError):
-                duration_value = None
-            if duration_value is not None and duration_value > label.max_duration_days:
-                states["duration"] = "over"
-                clues.append({
-                    "category": DRUG_DOSE,
-                    "rule_code": RULE_DOSE,
-                    "group": GROUP_VIOLATION,
-                    "subject_type": SUBJECT_PRESCRIPTION,
-                    "subject_ref": rx_ref,
-                    "quote": _quote(
-                        label.dosage_text, ("疗程", "不超过", "日", "周")) or "",
-                    "source_ref": f"drug_label.dosage_and_administration（说明书 {label.version}）",
-                    "version_triple": triple,
-                    "confidence": 0.9,
-                    "undetermined_reason": None,
-                    "detail": {
-                        "name": name,
-                        "generic_name": lookup.generic_name,
-                        "dose_dimension": "duration",
-                        "duration_days": duration_value,
-                        "max_duration_days": label.max_duration_days,
-                        "label_version": label.version,
-                        "field": "dosage_and_administration",
-                    },
-                })
         if compare_value is not None and limit is not None:
             if compare_value > limit:
                 states["dose"] = DOSE_OVER

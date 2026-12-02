@@ -115,10 +115,15 @@ def evaluate_sample(
     outcome.blocked_actual = result.status == "blocked"
     outcome.needs_human = result.status in ("needs_human", "degraded")
 
+    # 未判定计数在 coverage 的**子结构**里（cost / drug），
+    # 顶层没有 undetermined_lines 这个键 —— 此前读顶层，
+    # 于是这个判断恒为 False，「覆盖率是否正确报告」这条从未真正生效（R9-B1）。
     coverage = result.coverage or {}
+    cost_cov = coverage.get("cost") or {}
+    drug_cov = coverage.get("drug") or {}
     outcome.undetermined_actual = bool(
-        (coverage.get("undetermined_lines") or 0)
-        or (coverage.get("undetermined_prescriptions") or 0)
+        (cost_cov.get("undetermined_lines") or 0)
+        or (drug_cov.get("undetermined_prescriptions") or 0)
     )
 
     for clue in result.clues:
