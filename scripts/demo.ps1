@@ -1,4 +1,4 @@
-# 一键起演示工作台（Windows）
+﻿# 一键起演示工作台（Windows）
 #
 #   .\scripts\demo.ps1                 # 建演示库 → 起服务 → 打开浏览器
 #   .\scripts\demo.ps1 -Port 8123      # 换端口
