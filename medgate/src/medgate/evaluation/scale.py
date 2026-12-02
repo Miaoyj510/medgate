@@ -254,20 +254,54 @@ def _fingerprint(layer: str, scenario: str, case: dict[str, Any],
 
 
 def _element_names_in_text(text: str, elements: list[ScopeElement]) -> list[str]:
-    """条款文本里出现的要素**名字**（子串包含判断，不调用被测的 match_elements）。
+    """条款文本里出现的要素**名字**（不调用被测的 match_elements）。
 
     这是 R8-B3 的关键修正：金标不再由被测函数反推。
+
+    但也不能用"原始子串包含"来判断——真实条款里有空格
+    （"限用于 2 型糖尿病患者"），按原文子串匹配会漏掉"2型糖尿病"，
+    只命中父要素"糖尿病"，于是构造出的样本期望与实现对不上
+    （实现归一后取的是**更具体**的那个）。
+
+    所以这里用**归一后的文本**做包含判断，并取**最长匹配**的元素名：
+    "2 型糖尿病" 归一后含 "2型糖尿病"，比父要素 "糖尿病" 更具体，
+    取最长才是条款的真实意图。这与实现的最长匹配口径一致，
+    但**推导路径独立**（不调用 match_elements）。
     """
     if not text:
         return []
-    found: list[str] = []
+    from ..elements import norm
+
+    normalized = norm(text)
+    if not normalized:
+        return []
+    # 每个要素取它在条款里**最长**的命中写法（名称或别名）
+    forms: dict[str, str] = {}
     for element in elements:
         names = [element.name] + [
             a.strip() for a in (element.aliases or "").split(",") if a.strip()
         ]
-        if any(name and name in text for name in names):
-            found.append(element.name)
-    return list(dict.fromkeys(found))
+        hits = [norm(n) for n in names if n and norm(n) and norm(n) in normalized]
+        if hits:
+            forms[element.name] = max(hits, key=len)
+    if not forms:
+        return []
+
+    # **重叠消解**：若 A 的命中写法被 B 的命中写法包含（A 更宽泛），
+    # 丢掉 A —— "限用于 2 型糖尿病患者" 里的 "糖尿病" 是 "2型糖尿病" 的
+    # 宽泛写法，条款要的是后者。
+    #
+    # 但**并列的多个要素都要保留**："限用于 心力衰竭、房颤患者"
+    # 里的两个要素互不包含，两个都要（实现按"或"的关系处理）。
+    kept = []
+    for name, form in forms.items():
+        if any(
+            other is not name and other_form != form and form in other_form
+            for other, other_form in forms.items()
+        ):
+            continue
+        kept.append(name)
+    return list(dict.fromkeys(kept))
 
 
 def _aliases_of(session: Session, generic_name: str) -> tuple[str, ...]:

@@ -301,3 +301,140 @@ def test_loadtest_script_runs_and_reports_throughput():
     assert report["error_count"] == 0
     assert report["throughput_rps"] > 0
     assert "本机基线" in report["environment"]["note"]
+
+
+# ---------------------------------------------------------------- 缺陷回归
+
+
+def test_fee_only_case_has_no_spurious_cross_gate_conflict(session):
+    """只有费用明细、没有处方 → **不得**凭空产生"收了没开"冲突。
+
+    PRD 8.10 的数据冲突是"处方要素与费用明细中的药品/剂量不一致"——
+    不一致要两方都在场才能比。一侧为空是"没有数据可比"，
+    与 R4-B2「没有数据不等于不符合」同源：它该走未判定 / 补件，
+    不该冒充跨闸门冲突。
+
+    此前不区分"对侧没有这条"与"对侧根本没有数据"，
+    纯费用件的**每一条**明细都被报成"收了没开"，
+    逼双岗为不存在的冲突各签一次 cross 才准归档。
+    """
+    from medgate.orchestration import run_case
+
+    case = {
+        "case_id": "FEE-ONLY",
+        "region": "江西-南昌",
+        "service_date": "2026-03-14",
+        "lines": [{
+            "line_ref": "L1", "local_code": "XY0001",
+            "name": "阿莫西林胶囊", "spec": "0.25g", "price": 0.35, "unit": "粒",
+        }],
+        "prescriptions": [], "allergies": [], "diagnoses": [],
+    }
+    result = run_case(case, session=session)
+    missing = [c for c in result.conflicts if c["subtype"] == "missing_in_prescription"]
+    assert not missing, missing
+    assert result.status != "needs_human"
+
+
+def test_prescription_only_case_has_no_spurious_cross_gate_conflict(session):
+    """只有处方、没有费用明细 → 同理，不得报"开了没收"。"""
+    from medgate.orchestration import run_case
+
+    case = {
+        "case_id": "RX-ONLY",
+        "region": "江西-南昌",
+        "service_date": "2026-03-14",
+        "lines": [],
+        "prescriptions": [{
+            "rx_ref": "RX1", "name": "阿莫西林胶囊", "spec": "0.25g",
+            "dosage_form": "胶囊", "dose": 500, "dose_unit": "mg",
+            "dose_basis": "daily", "frequency": 3,
+        }],
+        "allergies": [], "diagnoses": [],
+    }
+    result = run_case(case, session=session)
+    missing = [c for c in result.conflicts if c["subtype"] == "missing_in_fee"]
+    assert not missing, missing
+
+
+def test_service_item_charge_is_not_a_cross_gate_conflict(session):
+    """服务项目收费本来就没有药品处方，不得报"收了没开"。"""
+    from medgate.orchestration import run_case
+
+    case = {
+        "case_id": "SVC",
+        "region": "江西-南昌",
+        "service_date": "2026-03-14",
+        "lines": [{
+            "line_ref": "L1", "local_code": "FY0001", "name": "静脉输液",
+            "mapping_type": "service_item", "price": 20.0, "unit": "次",
+        }],
+        "prescriptions": [], "allergies": [], "diagnoses": [],
+    }
+    result = run_case(case, session=session)
+    assert not [c for c in result.conflicts if c["subtype"] == "missing_in_prescription"]
+
+
+def test_both_sides_present_but_different_drugs_still_conflicts(session):
+    """两侧都有数据、药品对不上 → **仍要**报冲突（不能把真冲突一起修掉）。"""
+    from medgate.orchestration import run_case
+
+    case = {
+        "case_id": "BOTH",
+        "region": "江西-南昌",
+        "service_date": "2026-03-14",
+        "lines": [{
+            "line_ref": "L1", "local_code": "XY0001",
+            "name": "阿莫西林胶囊", "spec": "0.25g", "price": 0.35, "unit": "粒",
+        }],
+        "prescriptions": [{
+            "rx_ref": "RX1", "name": "地高辛片", "spec": "0.25mg",
+            "dosage_form": "片剂", "dose": 0.25, "dose_unit": "mg",
+            "dose_basis": "daily", "frequency": 1,
+        }],
+        "allergies": [], "diagnoses": [],
+    }
+    result = run_case(case, session=session)
+    subtypes = {c["subtype"] for c in result.conflicts}
+    assert "missing_in_prescription" in subtypes
+    assert "missing_in_fee" in subtypes
+
+
+def test_clause_with_space_resolves_to_the_specific_element(session):
+    """条款里有空格（"限用于 2 型糖尿病患者"）时，取最具体的那个要素。
+
+    按原文子串匹配会命中父要素"糖尿病"，构造出的期望就与实现对不上。
+    """
+    from medgate.evaluation.scale import collect_fee_seeds
+
+    seeds = collect_fee_seeds(session, service_date="2026-03-14")
+    metformin = next(s for s in seeds if "二甲双胍" in s.entry.generic_name)
+    assert "2型糖尿病" in metformin.element_names, metformin.element_names
+    assert "糖尿病" not in metformin.element_names, (
+        "父要素不应与子要素同时命中——条款要的是更具体的那个"
+    )
+
+
+def test_clause_with_two_parallel_elements_keeps_both(session):
+    """"限用于 心力衰竭、房颤患者"是两个并列要素，都要保留。"""
+    from medgate.evaluation.scale import collect_fee_seeds
+
+    seeds = collect_fee_seeds(session, service_date="2026-03-14")
+    digoxin = next(s for s in seeds if "地高辛" in s.entry.generic_name)
+    assert "心力衰竭" in digoxin.element_names, digoxin.element_names
+    assert "房颤" in digoxin.element_names, digoxin.element_names
+
+
+def test_offline_evaluation_on_layered_set_has_no_mismatch(session):
+    """分层集跑完整评测：线索类别与未判定维度都要零分歧。"""
+    from medgate.evaluation import build_layered_evaluation_set, run_offline_evaluation
+
+    samples, _ = build_layered_evaluation_set(session)
+    report = run_offline_evaluation(session, [s.to_sample() for s in samples])
+    assert report["clue_level"]["missed_samples"] == 0
+    assert report["clue_level"]["false_positive_samples"] == 0
+    assert report["case_level"]["coverage_mismatch"] == 0
+    assert report["case_level"]["blocked_mismatch"] == 0
+    assert report["hard_metrics"] == {
+        "hallucination": 0, "cross_gate_recall": 0, "version_misuse": 0,
+    }

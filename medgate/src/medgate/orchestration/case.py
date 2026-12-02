@@ -301,32 +301,49 @@ def _detect_data_conflicts(cost: dict[str, Any], drug: dict[str, Any]) -> list[d
                         })
 
     # 对侧缺项：处方开了但没收费 / 收费了但无处方
-    for key, lines in cost_by_generic.items():
-        if key not in rx_by_generic:
-            for line in lines:
-                conflicts.append({
-                    "type": CONFLICT_DATA,
-                    "subtype": "missing_in_prescription",
-                    "subject": key,
-                    "detail": "费用明细中的药品在处方中不存在（收了没开），要求补件核对",
-                    "cost_ref": line.get("line_ref"),
-                    "drug_ref": None,
-                    "cost_evidence": {"line_ref": line.get("line_ref"), "name": line.get("name")},
-                    "drug_evidence": None,
-                })
-    for key, rxs in rx_by_generic.items():
-        if key not in cost_by_generic:
-            for rx in rxs:
-                conflicts.append({
-                    "type": CONFLICT_DATA,
-                    "subtype": "missing_in_fee",
-                    "subject": key,
-                    "detail": "处方中的药品在费用明细中不存在（开了没收），要求补件核对",
-                    "cost_ref": None,
-                    "drug_ref": rx.get("rx_ref"),
-                    "cost_evidence": None,
-                    "drug_evidence": {"rx_ref": rx.get("rx_ref"), "name": rx.get("name")},
-                })
+    #
+    # **只有对侧确实有数据时才算"缺项"**（PRD 8.10 冲突类型 2 的定义是
+    # 「处方要素与费用明细中的药品/剂量不一致」——不一致要两方都在场才能比）。
+    #
+    # 此前不区分"对侧没有这条"与"对侧根本没有数据"：一侧为空时，
+    # 另一侧的**每一条**都被报成"收了没开 / 开了没收"。后果有三：
+    #   1. 纯费用件（只有收费明细、无处方）凭空产生 N 处数据冲突，
+    #      逼双岗为不存在的冲突各签一次 cross 才准归档；
+    #   2. 纯用药件（只有处方、无收费明细）同样；
+    #   3. **服务项目**（静脉输液等）本来就没有药品处方，
+    #      每笔服务项目收费都被报成"收了没开"——这是彻底的误报。
+    #
+    # 一侧为空不是"不一致"，而是"没有数据可比"——
+    # 与 R4-B2「没有数据不等于不符合」同源：它该走未判定 / 补件，
+    # 不该冒充跨闸门冲突。
+    if rx_by_generic:
+        for key, lines in cost_by_generic.items():
+            if key not in rx_by_generic:
+                for line in lines:
+                    conflicts.append({
+                        "type": CONFLICT_DATA,
+                        "subtype": "missing_in_prescription",
+                        "subject": key,
+                        "detail": "费用明细中的药品在处方中不存在（收了没开），要求补件核对",
+                        "cost_ref": line.get("line_ref"),
+                        "drug_ref": None,
+                        "cost_evidence": {"line_ref": line.get("line_ref"), "name": line.get("name")},
+                        "drug_evidence": None,
+                    })
+    if cost_by_generic:
+        for key, rxs in rx_by_generic.items():
+            if key not in cost_by_generic:
+                for rx in rxs:
+                    conflicts.append({
+                        "type": CONFLICT_DATA,
+                        "subtype": "missing_in_fee",
+                        "subject": key,
+                        "detail": "处方中的药品在费用明细中不存在（开了没收），要求补件核对",
+                        "cost_ref": None,
+                        "drug_ref": rx.get("rx_ref"),
+                        "cost_evidence": None,
+                        "drug_evidence": {"rx_ref": rx.get("rx_ref"), "name": rx.get("name")},
+                    })
     return conflicts
 
 
