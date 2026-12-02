@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
@@ -422,6 +424,26 @@ def create_app() -> FastAPI:
 
     # ---------- 案件编排 ----------
 
+    @app.get("/cases")
+    def list_cases_endpoint(status: str | None = None, limit: int = 100,
+                           session: Session = Depends(get_session)):
+        """案件列表（演示工作台用；只读）。"""
+        from .orchestration.signoff import list_cases
+
+        rows = list_cases(session, status=status, limit=limit)
+        return {"count": len(rows), "cases": rows}
+
+    @app.get("/cases/{case_id}/detail")
+    def case_detail_endpoint(case_id: str, session: Session = Depends(get_session)):
+        """案件完整详情（演示工作台用；只读，线索取自受理时固化的 handoff 快照）。"""
+        from .orchestration.signoff import case_detail
+
+        detail = case_detail(session, case_id)
+        if not detail.get("found"):
+            raise HTTPException(status_code=404, detail=f"案件 {case_id} 不存在")
+        return detail
+
+
     @app.post("/cases", status_code=201)
     def create_case(payload: CaseIn, response: Response,
                     session: Session = Depends(get_session)):
@@ -628,6 +650,7 @@ def create_app() -> FastAPI:
             "rules": [
                 {k: v for k, v in item.items() if k != "release"}
                 | {"release": {
+                    "release_id": item["release"].id,
                     "version": item["release"].version,
                     "scope_type": item["release"].scope_type,
                     "scope_value": item["release"].scope_value,
@@ -637,6 +660,18 @@ def create_app() -> FastAPI:
             ],
             "ambiguous": ambiguous,
             "note": "同码不同命名空间并存；同命名空间多候选不纳入并列出（R8-B6）",
+        }
+
+    @app.get("/rules/conflicts")
+    def rules_conflicts(session: Session = Depends(get_session)):
+        """属地增补规则与国家规则的覆盖冲突（FR-RULE-05）。"""
+        from .rules import detect_local_conflicts
+
+        conflicts = detect_local_conflicts(session)
+        return {
+            "count": len(conflicts),
+            "conflicts": conflicts,
+            "note": "属地优先是无条件覆盖关系；priority 只用于同属地内排序（R10-S6）",
         }
 
     @app.post("/rules/{rule_code}/release")
@@ -756,6 +791,18 @@ def create_app() -> FastAPI:
             case["extra_fields"] = extra_fields
         with session_scope() as session:
             return run_adversarial_suite(session, case, src_root=src_root)
+
+    # ---------- 演示工作台（静态页，零构建 / 零 npm / 离线可用）----------
+
+    # api.py 在 medgate/src/medgate/ 下，webui 与它同级
+    web_root = Path(__file__).resolve().parent / "webui"
+    if web_root.is_dir():
+        app.mount("/console", StaticFiles(directory=str(web_root), html=True),
+                  name="console")
+
+        @app.get("/", include_in_schema=False)
+        def console_root():
+            return RedirectResponse("/console/")
 
     @app.exception_handler(Exception)
     async def unhandled(request: Request, exc: Exception):  # pragma: no cover

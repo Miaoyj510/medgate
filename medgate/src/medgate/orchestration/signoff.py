@@ -628,6 +628,108 @@ def _pending_gates(session: Session, record: CaseRecord) -> list[dict[str, Any]]
     return pending
 
 
+def list_cases(
+    session: Session,
+    *,
+    status: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """案件列表（演示工作台用；只读，不改任何状态）。
+
+    列表项刻意带**线索分布**（违规 / 提示 / 候选）与未判定条数：
+    审核员扫一眼就知道这是一件"要处理"还是"只是提示"的件。
+    """
+    stmt = select(CaseRecord).order_by(CaseRecord.created_at.desc())
+    if status:
+        stmt = stmt.where(CaseRecord.status == status)
+    rows = session.scalars(stmt.limit(max(1, min(limit, 500)))).all()
+    out: list[dict[str, Any]] = []
+    for record in rows:
+        handoff = _handoff_of(record)
+        refs = handoff.get("evidence_refs") or []
+        groups = [str(ref.get("group") or "") for ref in refs]
+        coverage = handoff.get("coverage_report") or {}
+        out.append({
+            "case_id": record.case_id,
+            "status": record.status,
+            "round": record.round,
+            "region": record.region,
+            "service_date": (record.service_date.isoformat()
+                             if record.service_date else None),
+            "catalog_version": record.catalog_version,
+            "version_triple": record.version_triple,
+            "audit_ref": record.audit_ref,
+            "created_at": (record.created_at.isoformat()
+                           if record.created_at else None),
+            "clue_count": len(refs),
+            "violation_count": groups.count("violation"),
+            "advisory_count": groups.count("advisory"),
+            "candidate_count": groups.count("candidate"),
+            "conflict_count": len(handoff.get("cross_gate_flags") or []),
+            "undetermined_lines": coverage.get("undetermined_lines"),
+            "undetermined_prescriptions": coverage.get("undetermined_prescriptions"),
+            "degradation_count": len(handoff.get("degradation_flags") or []),
+        })
+    return out
+
+
+def case_detail(session: Session, case_id: str) -> dict[str, Any]:
+    """案件完整详情（演示工作台用；只读）。
+
+    线索来自**受理时固化的 handoff 快照**（`evidence_refs`），
+    **不重算** —— 与 FR-APPEAL-02「申诉复核以快照为准」同源（HB-10）。
+    """
+    from ..models import AppealRecord
+
+    record = session.scalars(
+        select(CaseRecord).where(CaseRecord.case_id == case_id)
+    ).first()
+    if record is None:
+        return {"found": False}
+    handoff = _handoff_of(record)
+    appeals = session.scalars(
+        select(AppealRecord).where(AppealRecord.case_id == case_id)
+        .order_by(AppealRecord.id)
+    ).all()
+    return {
+        "found": True,
+        "case": {
+            "case_id": record.case_id,
+            "status": record.status,
+            "round": record.round,
+            "region": record.region,
+            "service_date": (record.service_date.isoformat()
+                             if record.service_date else None),
+            "catalog_version": record.catalog_version,
+            "version_triple": record.version_triple,
+            "audit_ref": record.audit_ref,
+            "created_at": (record.created_at.isoformat()
+                           if record.created_at else None),
+            "updated_at": (record.updated_at.isoformat()
+                           if record.updated_at else None),
+            "escalated_at": (record.escalated_at.isoformat()
+                             if record.escalated_at else None),
+        },
+        "handoff": handoff,
+        "status": case_status(session, case_id),
+        "appeals": [
+            {
+                "id": row.id,
+                "clue_id": row.clue_id,
+                "appellant_role": row.appellant_role,
+                "reason": row.reason,
+                "expected_action": row.expected_action,
+                "status": row.status,
+                "decision": row.decision,
+                "decision_reason": row.decision_reason,
+                "decided_by": row.decided_by,
+                "decided_role": row.decided_role,
+            }
+            for row in appeals
+        ],
+    }
+
+
 def case_status(session: Session, case_id: str) -> dict[str, Any]:
     """案件当前状态、双岗签核情况与待办。"""
     record = session.scalars(

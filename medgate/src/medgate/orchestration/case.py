@@ -402,6 +402,13 @@ def _gate_requirements(clues: list[dict[str, Any]], conflicts: list[dict[str, An
 
 
 def _evidence_refs(clues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """线索 → 证据引用（四要素 + 分类信息）。
+
+    HB-4 只要求 `rule_id` / `quote` / `source_ref` / `version_triple` 四要素齐备，
+    缺一即丢弃。这里在四要素之外**附加**分类与判定元数据：
+    没有它们，审核台只能看到"有线索"，看不到"这是违规还是提示"、
+    "依据的是哪条规则（台账号）"、"为什么被降级为未判定"。
+    """
     return [
         {
             "rule_id": clue.get("rule_code"),
@@ -411,6 +418,16 @@ def _evidence_refs(clues: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "evidence_version": clue.get("evidence_version"),
             "subject_type": clue.get("subject_type"),
             "subject_ref": clue.get("subject_ref"),
+            # 以下为附加分类信息（不影响 HB-4 四要素判定）
+            "category": clue.get("category"),
+            "group": clue.get("group"),
+            "confidence": clue.get("confidence"),
+            "undetermined_reason": clue.get("undetermined_reason"),
+            "rule_namespace": clue.get("rule_namespace"),
+            "rule_official_no": clue.get("rule_official_no"),
+            "rule_dsl_hit": clue.get("rule_dsl_hit"),
+            "rule_conflict": clue.get("rule_conflict"),
+            "rule_binding": clue.get("rule_binding"),
         }
         for clue in clues
     ]

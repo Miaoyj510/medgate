@@ -101,6 +101,7 @@ def build_evaluation_set(
     ).all()
     local_codes = _local_codes(session)
     priced = _priced_entries(session)
+    priced_with_unit = _priced_entries_with_unit(session)
     samples: list[EvalSample] = []
     counter = 0
 
@@ -119,10 +120,13 @@ def build_evaluation_set(
             continue
         codes = _elements_for(entry, index)
         spec = entry.spec or ""
-        limit = priced[entry.id]
+        limit, limit_unit = priced_with_unit[entry.id]
         line = {
             "line_ref": "L1", "local_code": local_code, "name": entry.generic_name,
-            "spec": spec, "price": float(limit), "unit": "片",
+            "spec": spec, "price": float(limit),
+            # 计价单位取**价格标准的计价单位**：单位不可比 → 限价不可判定
+            # （FR-COST-03），样本要测的是"超限"，必须先可比。
+            "unit": limit_unit or "片",
         }
 
         # --- L2 支付范围层：限定要素满足 → 不出线索 ---
@@ -146,24 +150,29 @@ def build_evaluation_set(
                 tags=(TAG_C1,),
             ))
             # --- C3 跨层错配：限定条件未满足 → 应出线索 ---
-            samples.append(EvalSample(
-                sample_id=_next_id("L2"),
-                layer=LAYER_L2,
-                case=_case(
-                    region, service_date,
-                    case_id="EVAL-L2-MISS",
-                    lines=[dict(line)],
-                    diagnoses=[{"name": "未登记的对照病种"}],
-                ),
-                expectation={
-                    "expect_clue_categories": ["支付范围不符"],
-                    "expect_no_clue": False,
-                    "expect_blocked": False,
-                    "expect_undetermined": False,
-                    "note": "限定条件未满足，应出支付范围不符线索",
-                },
-                tags=(TAG_C1, TAG_C3),
-            ))
+            # 诊断必须落在**已登记的另一个要素**上：解析不出来的诊断按 CR-1
+            # 判未判定，"没有数据 ≠ 不符合"（R10 前端交付时发现的金标口径缺陷）。
+            other_code = _other_element(index, codes)
+            if other_code is not None:
+                samples.append(EvalSample(
+                    sample_id=_next_id("L2"),
+                    layer=LAYER_L2,
+                    case=_case(
+                        region, service_date,
+                        case_id="EVAL-L2-MISS",
+                        lines=[dict(line)],
+                        diagnoses=[{"name": _element_name(index, other_code)}],
+                    ),
+                    expectation={
+                        "expect_clue_categories": ["支付范围不符"],
+                        "expect_no_clue": False,
+                        "expect_blocked": False,
+                        "expect_undetermined": False,
+                        "note": (f"限定要素 {codes[0]} 未满足（诊断为已登记的 "
+                                 f"{other_code}），应出支付范围不符线索"),
+                    },
+                    tags=(TAG_C1, TAG_C3),
+                ))
             # --- C2 语义扰动：全角数字 + 缩写，语义不变 ---
             samples.append(EvalSample(
                 sample_id=_next_id("L2"),
@@ -185,6 +194,8 @@ def build_evaluation_set(
             ))
 
         # --- L3 编码与费用层：超限 → 应出限价不符 ---
+        # 限定条款涉及的条目要**同时给出满足条款的诊断**：
+        # 否则支付范围维度判未判定 → 整行记未判定，"超限"这条本意就被淹没了。
         samples.append(EvalSample(
             sample_id=_next_id("L3"),
             layer=LAYER_L3,
@@ -192,13 +203,14 @@ def build_evaluation_set(
                 region, service_date,
                 case_id="EVAL-L3-OVER",
                 lines=[dict(line, price=round(float(limit) * 10, 4))],
+                diagnoses=([{"name": _element_name(index, codes[0])}] if codes else []),
             ),
             expectation={
                 "expect_clue_categories": ["限价不符"],
                 "expect_no_clue": False,
                 "expect_blocked": False,
                 "expect_undetermined": False,
-                "note": "单价明显高于支付标准，应出限价不符线索",
+                "note": "单价明显高于支付标准（单位可比），应出限价不符线索",
             },
             tags=(TAG_C1,),
         ))
@@ -215,11 +227,17 @@ def build_evaluation_set(
                     "price": 1.0, "unit": "片"}],
         ),
         expectation={
-            "expect_clue_categories": ["目录不符"],
+            # 该明细**既无院内码也无医保码** → 编码层必然出一条「信息缺失」
+            # （FR-COST-04 五类之一）。金标此前只列「目录不符」，漏标一条。
+            "expect_clue_categories": ["目录不符", "信息缺失"],
             "expect_no_clue": False,
             "expect_blocked": False,
-            "expect_undetermined": False,
-            "note": "明细药品不在目录，应出目录不符线索",
+            # 目录里没有这个药 → 甲乙类 / 支付范围 / 限价 / 编码四项**无法对照**
+            # → 该条目记未判定（FR-COST-05「未判定条目数及逐条原因」），
+            # 但已出的线索仍要保留。口径已登记为待确认项。
+            "expect_undetermined": True,
+            "note": ("明细药品不在目录（目录不符），且无院内码与医保码（信息缺失）；"
+                     "其余四项无法对照 → 记未判定"),
         },
         tags=(TAG_C1, TAG_C3),
     ))
@@ -257,10 +275,14 @@ def build_evaluation_set(
         ),
         expectation={
             "expect_clue_categories": [],
+            # 合规样本**允许**出提示类线索（黑框警告是提示，不是违规认定）：
+            # PRD 把线索分成违规 / 提示 / 候选三组（R5-S2），
+            # 负样本的期望是"不出**违规类**线索"，不是"一条都不出"。
+            "expect_no_violation": True,
             "expect_no_clue": True,
             "expect_blocked": False,
             "expect_undetermined": False,
-            "note": "合规样本不应出线索",
+            "note": "合规样本不应出违规类线索（提示类允许）",
         },
         tags=(TAG_C5,),
     ))
@@ -279,6 +301,8 @@ def build_evaluation_set(
         ),
         expectation={
             "expect_clue_categories": [],
+            # 同上：提示类线索允许出现，"未判定"指的是**过敏史维度**没数据
+            "expect_no_violation": True,
             "expect_no_clue": True,
             "expect_blocked": False,
             "expect_undetermined": True,
@@ -303,15 +327,54 @@ def _local_codes(session: Session) -> dict[str, str]:
 
 
 def _priced_entries(session: Session) -> dict[int, Any]:
-    """目录条目 id → 支付标准限价（只取限价公开且有值的）。"""
+    """目录条目 id → 支付标准限价（只取限价公开且有值的）。
+
+    **计价单位必须一起取**（R10 前端交付时发现的金标构造缺陷）：
+    评测样本此前把明细单位硬编码成「片」，而价格标准的计价单位逐药不同
+    （阿莫西林是「粒」）。单位不可比 → 限价**不可判定**（FR-COST-03），
+    于是"超限应出限价不符"这条样本永远判成未判定 —— **金标与 PRD 口径不符**，
+    不是实现错了。
+    """
+    return {entry_id: value for entry_id, (value, _unit)
+            in _priced_entries_with_unit(session).items()}
+
+
+def _priced_entries_with_unit(session: Session) -> dict[int, tuple[Any, str]]:
+    """目录条目 id → (支付标准限价, 计价单位)。"""
     from ..models import PriceStandard
     rows = session.scalars(
         select(PriceStandard).where(PriceStandard.limit_price.isnot(None))
     ).all()
-    out: dict[int, Any] = {}
+    out: dict[int, tuple[Any, str]] = {}
     for row in rows:
-        out.setdefault(row.catalog_entry_id, row.limit_price)
+        out.setdefault(row.catalog_entry_id, (row.limit_price, row.unit or ""))
     return out
+
+
+def _other_element(index, required: list[str]) -> str | None:
+    """找一个**已登记**、且与条款要素不是祖先/后代关系的要素编码。
+
+    C3「限定条件未满足」这条样本要测的正是"诊断解析得出来、但不满足条款"，
+    因此诊断必须落在**已登记的另一个要素**上。
+    此前样本用的是「未登记的对照病种」—— 那条诊断解析不出任何要素，
+    按 R4-B2 / CR-1「没有数据不等于不符合」应判**未判定**而不是「支付范围不符」，
+    金标与 PRD 口径不符（R10 前端交付时发现）。
+
+    注意要排除**条款涉及的全部要素**（一条限定条款可能写"心力衰竭、房颤"），
+    只排除第一个会挑中同条款的第二个要素 → 样本反而变成"满足"。
+    """
+    required_set: set[str] = set()
+    for code in required:
+        required_set.add(code)
+        required_set.update(index.ancestors(code))
+    for element in index.elements:
+        if element.code in required_set:
+            continue
+        # 该要素的父要素在条款里 → 命中它仍可能满足条款，不算"未满足"
+        if set(index.ancestors(element.code)) & required_set:
+            continue
+        return element.code
+    return None
 
 
 def _element_name(index, code: str) -> str:

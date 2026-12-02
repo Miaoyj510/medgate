@@ -114,7 +114,17 @@ def evaluate_sample(
     actual = tuple(clue.get("category") for clue in result.clues)
     outcome.actual_categories = actual
     outcome.missed = tuple(c for c in expected if c not in actual)
-    outcome.false_positive = tuple(c for c in actual if c not in expected)
+    # 负样本口径：`expect_no_violation` 表示"不出**违规类**线索"，
+    # 提示类（黑框警告等）允许出现 —— PRD 把线索分成违规 / 提示 / 候选三组（R5-S2），
+    # 提示类不是违规认定。此前负样本的期望写成"一条线索都不出"，
+    # 于是说明书提示被算成误报（R10 前端交付时发现）。
+    allowed = set(expected)
+    if expectation.get("expect_no_violation"):
+        allowed |= {
+            clue.get("category") for clue in result.clues
+            if (clue.get("group") or "") != "violation"
+        }
+    outcome.false_positive = tuple(c for c in actual if c not in allowed)
     outcome.blocked_actual = result.status == "blocked"
     outcome.needs_human = result.status in ("needs_human", "degraded")
 
@@ -275,8 +285,17 @@ def run_offline_evaluation(
             "expected_total": expected_total,
             "actual_total": actual_total,
             "matched": matched_total,
+            # **与阈值判定同口径**：分母是金标期望数。
+            # 此前这里用"实现产出数"当分母，报告里同时出现两个准确率且互相矛盾
+            # —— 一个全盲实现能算出 100%（R10-B2）。
             "classification_accuracy": round(
+                matched_total / expected_total, 4) if expected_total else None,
+            # 精确率单独列：报出来的线索里有多少是对的（分母 = 实现产出数）
+            "precision": round(
                 matched_total / actual_total, 4) if actual_total else None,
+            # 漏报率：应报未报的比例（分母 = 金标期望数）
+            "miss_rate": round(
+                len(missed) / expected_total, 4) if expected_total else None,
             "missed_samples": len(missed),
             "false_positive_samples": len(false_positive),
             "evidence_locatable_rate": None if evidence_ok_rate is None

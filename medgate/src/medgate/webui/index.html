@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MedGate · 医保智能审核与处方前置 Agent 平台</title>
+<meta name="description" content="双闸门前置核查工作台：费用侧核「钱」，用药侧核「药」，只出线索与依据。">
+<link rel="stylesheet" href="./styles.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%237C3AED'/%3E%3Cpath d='M16 6l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10v-6z' fill='none' stroke='white' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='M12 16l3 3 5-6' fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<a class="skip-link" href="#main">跳到主内容</a>
+
+<header class="app-header">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 32 32" width="28" height="28"><rect width="32" height="32" rx="8" fill="currentColor"/><path d="M16 6l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10v-6z" fill="none" stroke="#fff" stroke-width="2.2" stroke-linejoin="round"/><path d="M12 16l3 3 5-6" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </span>
+    <span class="brand-text">
+      <strong>MedGate</strong>
+      <span>医保智能审核与处方前置 Agent 平台 · 双闸门</span>
+    </span>
+  </div>
+
+  <div class="header-meta">
+    <span class="meta-item" id="engine-state" title="规则引擎与服务状态">
+      <span class="dot dot-neutral" id="engine-dot"></span><span id="engine-label">连接中…</span>
+    </span>
+    <div class="identity" id="identity-switch">
+      <button type="button" class="identity-btn" id="identity-btn" aria-haspopup="listbox" aria-expanded="false">
+        <span class="avatar" id="identity-avatar" aria-hidden="true">李</span>
+        <span class="identity-text">
+          <span class="identity-name" id="identity-name">李医保</span>
+          <span class="identity-role" id="identity-role">医保办审核员</span>
+        </span>
+        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      </button>
+      <div class="identity-menu" id="identity-menu" role="listbox" hidden></div>
+    </div>
+  </div>
+</header>
+
+<p class="disclaimer-bar" id="disclaimer-bar">
+  <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+  <span>本结果为<strong>待核线索</strong>与依据引用，<strong>不构成拒付认定、违规认定或临床结论</strong>；费用侧结论由医保办作出，用药侧结论由临床药师作出。未判定条目表示本轮依据不足，不得读作「没有问题」。</span>
+</p>
+
+<div class="app-body">
+  <nav class="rail" aria-label="主导航">
+    <a class="rail-item is-active" href="#/workbench" data-view="workbench">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+      <span>案件</span>
+    </a>
+    <a class="rail-item" href="#/ledger" data-view="ledger">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+      <span>台账</span>
+    </a>
+    <a class="rail-item" href="#/evaluation" data-view="evaluation">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+      <span>评测</span>
+    </a>
+    <div class="rail-spacer"></div>
+    <button type="button" class="rail-item rail-btn" id="btn-about">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+      <span>说明</span>
+    </button>
+  </nav>
+
+  <main class="view" id="main" tabindex="-1"></main>
+</div>
+
+<div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="false"></div>
+
+<dialog class="modal" id="modal">
+  <form method="dialog" class="modal-card" id="modal-card">
+    <header class="modal-head">
+      <h2 id="modal-title">标题</h2>
+      <button type="submit" class="icon-btn" aria-label="关闭">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </header>
+    <div class="modal-body" id="modal-body"></div>
+    <footer class="modal-foot" id="modal-foot"></footer>
+  </form>
+</dialog>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>

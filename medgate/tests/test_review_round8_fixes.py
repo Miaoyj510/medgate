@@ -171,13 +171,29 @@ def test_r8b1_suite_reports_the_probe(tmpfile):
 # ---------------------------------------------------------------- R8-B2
 
 
-def test_r8b2_low_accuracy_fails_the_batch(session):
-    """分类准确率不达标 → 整批判不通过（此前照样输出"通过"）。"""
+def test_r8b2_low_accuracy_fails_the_batch(session, monkeypatch):
+    """分类准确率不达标 → 整批判不通过（此前照样输出"通过"）。
+
+    这里**不再依赖真实评测集碰巧低准确率**（R10-S15 指出的"锚点错位 / 恒真"）：
+    直接把判定层换成一个"报错类别"的实现，准确率必然掉下去，用例才真的在测阈值判定。
+    """
+    import medgate.evaluation.runner as runner_module
+
     samples = build_evaluation_set(session)
+    original = runner_module.run_case
+
+    def _wrong_case(case, session=None):
+        result = original(case, session=session)
+        for clue in result.clues:
+            clue["category"] = "分类错位"
+        return result
+
+    monkeypatch.setattr(runner_module, "run_case", _wrong_case)
     report = run_offline_evaluation(session, samples)
     accuracy = report["clue_level"]["classification_accuracy"]
     thresholds = {c["name"]: c for c in report["threshold_checks"]}
     assert "线索分类准确率" in thresholds
+    assert accuracy is not None and accuracy < 0.92
     if accuracy is not None and accuracy < 0.92:
         assert report["passed"] is False
         assert report["verdict"] == "不通过"
