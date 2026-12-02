@@ -14,8 +14,7 @@ services:
       - "8000:8000"
     environment:
       APP_ENV: ${APP_ENV:-prod}
-      DATABASE_URL: postgresql+psycopg://medgate:medgate@db:5432/medgate
-      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: postgresql+psycopg://medgate:${POSTGRES_PASSWORD:-medgate-local-only}@db:5432/medgate
       # 大模型走云端 API Key（本机无独显，不做本地推理）
       LLM_MODE: ${LLM_MODE:-off}
       MINIMAX_API_KEY: ${MINIMAX_API_KEY:-}
@@ -25,8 +24,6 @@ services:
       MEDGATE_LOAD_SEEDS: ${MEDGATE_LOAD_SEEDS:-0}
     depends_on:
       db:
-        condition: service_healthy
-      redis:
         condition: service_healthy
     deploy:
       resources:
@@ -38,7 +35,7 @@ services:
     image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: medgate
-      POSTGRES_PASSWORD: medgate
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-medgate-local-only}
       POSTGRES_DB: medgate
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -53,19 +50,5 @@ services:
           memory: 1g
     restart: unless-stopped
 
-  redis:
-    image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb",
-             "--maxmemory-policy", "allkeys-lru"]
-    volumes:
-      - redisdata:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-    restart: unless-stopped
-
 volumes:
   pgdata:
-  redisdata:

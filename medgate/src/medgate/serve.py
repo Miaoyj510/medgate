@@ -39,6 +39,7 @@ SEED_CHAIN: list[tuple[str, str]] = [
     ("rule_candidates", "rule_candidates_sample.csv"),
     ("rule_codes", "rule_codes_sample.csv"),
     ("signers", "signers_sample.csv"),
+    ("credentials", "api_credentials_sample.csv"),
     ("price_item_mappings", "price_item_mappings_sample.csv"),
     ("indications", "indication_catalog_sample.csv"),
     ("high_alert", "high_alert_drugs_sample.csv"),
@@ -59,7 +60,14 @@ def seed_dir() -> Path:
     但每个请求都返回"没有生效的目录版本"。所以这里必须支持显式路径，
     并由 `load_seed_data()` 在找不到时**直接报错**而不是跳过。
     """
+    # 配置项与读取点一一对应（R10-S23③）：`seed_dir` 现在真的被读到，
+    # 不再只有 `MEDGATE_SEED_DIR` 一条路。
+    settings = config_module.get_settings()
     override = os.environ.get("MEDGATE_SEED_DIR")
+    if not override:
+        configured = settings.seed_path
+        if configured.is_dir() and any(configured.glob("*.csv")):
+            return configured
     if override:
         # 显式指定就**只用这个**：指错了要当场失败，
         # 悄悄回退到别处会让部署方以为灌的是自己准备的那套种子。
@@ -103,7 +111,19 @@ def bootstrap(*, load_seeds: bool | None = None) -> dict[str, Any]:
         return report
 
     db_module.init_db()
-    report["schema_ready"] = True
+    # 表结构自检：**表 + 列**两级（R10-B12）。
+    # `create_all` 只建缺失的表、不给已有的表加列 —— 1.18 给 case_record
+    # 加的 version_key_json 在老库上根本不存在，此前这里直接写 True，
+    # 服务"正常启动但每个写请求都 500"。
+    from .schema import check_schema
+
+    ok_schema, detail, diff = check_schema(db_module.get_engine())
+    report["schema_ready"] = ok_schema
+    report["schema_detail"] = detail
+    if not ok_schema:
+        report["warnings"].append(
+            f"表结构未就绪：{detail}；请跑 python scripts/migrate_s2.py --apply")
+        return report
     if load_seeds is None:
         load_seeds = os.environ.get("MEDGATE_LOAD_SEEDS", "").lower() in ("1", "true", "yes")
     if load_seeds:
@@ -143,6 +163,7 @@ def load_seed_data() -> list[str]:
         import_indications,
         import_severity_policies,
     )
+    from .auth import import_credentials
     from .orchestration.signoff import import_signers
     from .rules import import_rule_batches, import_rule_candidates, import_rule_codes
 
@@ -161,6 +182,7 @@ def load_seed_data() -> list[str]:
         "rule_candidates": import_rule_candidates,
         "rule_codes": import_rule_codes,
         "signers": import_signers,
+        "credentials": import_credentials,
         "price_item_mappings": import_price_item_mappings,
         "indications": import_indications,
         "high_alert": import_high_alert_drugs,
@@ -192,7 +214,9 @@ def resolve_listen(*, host: str | None = None, port: int | None = None) -> tuple
     启动器**必须真的读它们**——否则镜像里的端口配置是假的（第 9 轮自检发现）。
     """
     resolved_host = host or os.environ.get("API_HOST") or "0.0.0.0"
-    raw_port = port if port is not None else os.environ.get("API_PORT") or "8000"
+    settings = config_module.get_settings()
+    raw_port = (port if port is not None
+                else os.environ.get("API_PORT") or settings.api_port)
     try:
         resolved_port = int(str(raw_port))
     except ValueError as exc:
@@ -212,16 +236,33 @@ def resolve_workers() -> int:
     if workers <= 0:
         # 并发目标 50~100（PRD 13.8.6）：单机按 (2×CPU+1) 起，
         # 生产仍要靠多副本横向扩，而不是把 worker 开到把内存压爆。
-        workers = (os.cpu_count() or 2) * 2 + 1
+        # 感知 cgroup / CPU 亲和度：容器里 `os.cpu_count()` 报的是**宿主**核数，
+        # `--cpus=1` 的容器会按宿主核数起进程，有 OOM 风险（R10-S24②）。
+        try:
+            usable = len(os.sched_getaffinity(0))
+        except AttributeError:      # Windows / 老内核
+            usable = os.cpu_count() or 2
+        workers = usable * 2 + 1
     return workers
 
 
 def run(*, host: str | None = None, port: int | None = None) -> None:  # pragma: no cover
     import uvicorn
 
+    settings = config_module.get_settings()
+    # 服务端日志级别真正生效（R10-S23④）：此前只有 cli 传了 log_level，
+    # 服务路径走 db.setup_logging() 的默认 INFO，改 LOG_LEVEL 没用。
+    from .logging_setup import setup_logging
+
+    setup_logging(settings.log_level)
     report = bootstrap()
     for warning in report["warnings"]:
         print(f"[warn] {warning}", file=sys.stderr)
+    if not report.get("schema_ready"):
+        # 结构没就绪就起服务 = 每个请求都 500/409，运维看不出来（R10-B12）。
+        print("[error] 表结构未就绪，服务不启动。请先跑 "
+              "python scripts/migrate_s2.py --apply", file=sys.stderr)
+        raise SystemExit(1)
     resolved_host, resolved_port = resolve_listen(host=host, port=port)
     workers = resolve_workers()
     dev = report["app_env"] == "dev"

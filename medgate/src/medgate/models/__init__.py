@@ -27,7 +27,9 @@ from .appeal import (
 from .base import Base
 from .extraction import ElementExtraction
 from .case import (
+    ApiCredential,
     CASE_APPEALED,
+    CASE_BLOCKED,
     CASE_APPEAL_PACKET,
     CASE_ARCHIVED,
     CASE_ARCHIVING,
@@ -154,6 +156,7 @@ __all__ = [
     "AppealSnapshot",
     "EvidencePack",
     "CASE_APPEALED",
+    "CASE_BLOCKED",
     "CASE_APPEAL_PACKET",
     "CASE_ARCHIVED",
     "CASE_ARCHIVING",
@@ -170,6 +173,7 @@ __all__ = [
     "GATE_COST",
     "GATE_CROSS",
     "GATE_DRUG",
+    "ApiCredential",
     "AuditEvent",
     "CaseRecord",
     "Notification",

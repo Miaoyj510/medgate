@@ -40,26 +40,26 @@ from sqlalchemy.orm import Session  # noqa: E402
 from medgate import db  # noqa: E402
 from medgate.models import Base  # noqa: E402
 
-# 表 → [(列名, 类型, 可空)]
-NEW_COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
-    "drug_label": [
-        ("dosage_form", "VARCHAR(64)", False),
-        ("max_dose_per_single", "NUMERIC(12, 4)", True),
-        ("max_duration_days", "INTEGER", True),
-    ],
-    "price_standard": [
-        ("catalog_version", "VARCHAR(32)", True),
-    ],
-    "ddi_scope": [
-        ("effective_from", "DATE", True),
-        ("effective_to", "DATE", True),
-    ],
-    "ddi_library": [
-        ("priority", "INTEGER", True),
-        ("effective_from", "DATE", True),
-        ("effective_to", "DATE", True),
-    ],
-}
+def model_columns(engine) -> dict[str, list[tuple[str, str, bool]]]:
+    """模型声明的列 → (列名, SQL 类型, 是否可空)。
+
+    **不再手写列清单**（R10-B12）：此前 `NEW_COLUMNS` 只列了 4 张表，
+    `case_record.version_key_json`（1.18 加）等列压根没登记 ——
+    清单漏哪一列，迁移就漏哪一列，测试也测不到哪一列。
+    现在列清单直接由**模型**推导，模型加了列，迁移就一定会看到。
+    """
+    out: dict[str, list[tuple[str, str, bool]]] = {}
+    dialect = engine.dialect
+    for name, table in Base.metadata.tables.items():
+        cols: list[tuple[str, str, bool]] = []
+        for col in table.columns:
+            try:
+                type_ = col.type.compile(dialect=dialect)
+            except Exception:  # noqa: BLE001 —— 拿不到类型就退回 TEXT
+                type_ = "TEXT"
+            cols.append((col.name, type_, bool(col.nullable)))
+        out[name] = cols
+    return out
 
 
 def report(apply: bool, *, result: dict[str, Any] | None = None) -> int:
@@ -83,9 +83,9 @@ def report(apply: bool, *, result: dict[str, Any] | None = None) -> int:
     else:
         print("缺表：无")
 
-    # 2) 缺列 → 加列
+    # 2) 缺列 → 加列（列清单由模型推导，不是手写）
     structural_gaps: list[str] = []
-    for table, columns in NEW_COLUMNS.items():
+    for table, columns in model_columns(engine).items():
         if table not in tables:
             continue
         existing = {c["name"] for c in inspector.get_columns(table)}
@@ -104,7 +104,6 @@ def report(apply: bool, *, result: dict[str, Any] | None = None) -> int:
                 with engine.begin() as conn:
                     conn.execute(text(
                         f"ALTER TABLE {table} ADD COLUMN {name} {type_}"
-                        + ("" if nullable else "")
                     ))
                 print("  → 已加列（历史行留空，需回填或人工确认）")
 

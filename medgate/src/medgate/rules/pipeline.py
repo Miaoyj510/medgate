@@ -49,6 +49,8 @@ from ..models import (
     CLASS_CROSS,
     CLASS_DRUG,
     CLASS_UNCLASSIFIED,
+    SCOPE_DEPARTMENT,
+    SCOPE_FAMILY,
     SCOPE_GLOBAL,
     RuleCandidate,
     RuleConfirmation,
@@ -597,7 +599,9 @@ def release(
         version=version or f"{candidate.batch_no}-r1",
         scope_type=scope_type,
         scope_value=scope_value,
-        effective_from=effective_from or date.today(),
+        # 生效日默认取**候选规则自身的生效日**，而不是"今天"：
+        # 否则历史案件按就诊日回放时取不到当时的发布集（R10-B1）。
+        effective_from=effective_from or candidate.effective_from or date.today(),
         released_by=released_by or candidate.confirmed_by,
         released_at=_now(),
     )
@@ -624,6 +628,73 @@ def rollback(
     return {"ok": True, "rolled_back_at": release_row.rolled_back_at.isoformat()}
 
 
+def find_candidate(
+    session: Session,
+    rule_code: str,
+    namespace: str | None = None,
+) -> RuleCandidate | None:
+    """按 (规则号, 命名空间) 定位候选规则。同命名空间多候选 → 返回 None。
+
+    刻意**不返回第一条**：同码多候选本身就是歧义，交人工裁决（R8-B6）。
+    """
+    stmt = select(RuleCandidate).where(RuleCandidate.rule_code == rule_code)
+    if namespace and namespace != "CN":
+        stmt = stmt.where(RuleCandidate.namespace == namespace)
+    elif namespace == "CN":
+        stmt = stmt.where(_national_namespace_clause())
+    rows = list(session.scalars(stmt.order_by(RuleCandidate.id)).all())
+    if len(rows) != 1:
+        return None
+    return rows[0]
+
+
+def release_rule(
+    session: Session,
+    *,
+    rule_code: str,
+    namespace: str | None = None,
+    scope_type: str = SCOPE_GLOBAL,
+    scope_value: str | None = None,
+    effective_from: date | None = None,
+    released_by: str | None = None,
+    version: str | None = None,
+) -> dict[str, Any]:
+    """发布一条候选规则（R10-B1：此前 `release()` 全库无调用点）。
+
+    这是给 API / CLI 用的**服务层入口**：定位候选 → 校验 → 发布 → 留痕。
+    """
+    candidate = find_candidate(session, rule_code, namespace)
+    if candidate is None:
+        return {"ok": False, "reason": (
+            f"规则号 {rule_code}"
+            + (f"（命名空间 {namespace}）" if namespace else "")
+            + "未唯一匹配到候选规则（同码多候选即为歧义，不得取第一条）")}
+    result = release(
+        session, candidate,
+        scope_type=scope_type, scope_value=scope_value,
+        effective_from=effective_from, released_by=released_by, version=version,
+    )
+    if result.get("ok"):
+        result["rule_code"] = candidate.rule_code
+        result["namespace"] = candidate.namespace or "CN"
+        result["effective_from"] = (
+            effective_from or candidate.effective_from or date.today()
+        ).isoformat()
+    return result
+
+
+def rollback_release(session: Session, *, release_id: int, reason: str) -> dict[str, Any]:
+    """回滚一条发布（R10-B1：此前 `rollback()` 全库无调用点）。"""
+    row = session.get(RuleRelease, release_id)
+    if row is None:
+        return {"ok": False, "reason": f"发布记录 {release_id} 不存在"}
+    result = rollback(session, row, reason=reason)
+    if result.get("ok"):
+        result["release_id"] = release_id
+        result["rule_code"] = row.rule_code
+    return result
+
+
 def active_releases(session: Session, day: date | None = None) -> list[RuleRelease]:
     """当前生效的规则发布（未回滚、在生效期内）。"""
     day = day or date.today()
@@ -643,7 +714,32 @@ def _national_namespace_clause():
     return or_(RuleCandidate.namespace == "CN", RuleCandidate.namespace.is_(None))
 
 
-def production_rules(session: Session, day: date | None = None) -> dict[str, dict[str, Any]]:
+def scope_applies(
+    scope_type: str,
+    scope_value: str | None,
+    rule_family: str | None,
+    department: str | None = None,
+) -> bool:
+    """灰度范围是否覆盖当前案件（R10-B1）。
+
+    `global` 全量；`family` 只对该规则族生效；`dept` 只对指定科室生效。
+    科室灰度**必须**能确认案件科室才套用 —— 科室不明时不得套用。
+    """
+    if scope_type == SCOPE_GLOBAL:
+        return True
+    if scope_type == SCOPE_FAMILY:
+        return bool(scope_value) and rule_family == scope_value
+    if scope_type == SCOPE_DEPARTMENT:
+        return bool(department) and bool(scope_value) and scope_value == department
+    return False
+
+
+def production_rules(
+    session: Session,
+    day: date | None = None,
+    *,
+    department: str | None = None,
+) -> dict[str, dict[str, Any]]:
     """生产规则集：已确认已发布且当前生效的规则（R8-B6 修订）。
 
     键是 **`(规则号, 命名空间)`** 而不是规则号：同一条规则号可以同时存在
@@ -654,6 +750,8 @@ def production_rules(session: Session, day: date | None = None) -> dict[str, dic
     ambiguous: list[str] = []
     for rel in active_releases(session, day):
         namespace = rel.namespace or "CN"
+        # 灰度范围过滤（R10-B1）：`scope_type` / `scope_value` 此前只写不读，
+        # "灰度发布"名不副实 —— 科室灰度的规则会套用到别的科室。
         # 精确按 (规则号, 命名空间) 定位候选：同码的国家条目与地方增补
         # 是两条合法规则，必须并存；只有**同一命名空间内**多候选才是歧义。
         candidates = session.scalars(
@@ -673,6 +771,9 @@ def production_rules(session: Session, day: date | None = None) -> dict[str, dic
         candidate = candidates[0] if candidates else None
         if candidate is None:
             ambiguous.append(f"{rel.rule_code}::{namespace}（发布记录找不到对应候选规则）")
+            continue
+        if not scope_applies(rel.scope_type or SCOPE_GLOBAL, rel.scope_value,
+                             candidate.rule_family, department):
             continue
         key = f"{rel.rule_code}::{namespace}"
         if key in out:
@@ -710,8 +811,11 @@ def detect_local_conflicts(session: Session) -> list[dict[str, Any]]:
             same_code = loc.rule_code == nat.rule_code
             if not (same_family or same_code):
                 continue
-            if (loc.priority or 10) >= (nat.priority or 10):
-                continue      # 优先级不高于国家规则 → 不构成覆盖冲突
+            # 属地优先是**无条件**的覆盖关系：命名空间是 LOCAL- 开头就覆盖同族国家规则。
+            # 此前要求 `loc.priority < nat.priority` 才算冲突 ——
+            # 等于把"属地优先"实现成"地方必须自己声明更高优先级才生效"，
+            # PRD FR-RULE-05 被实现成了可选项（R10-S6）。
+            # `priority` 只用于**同属地内**排序，不参与覆盖判定。
             conflicts.append({
                 "type": "地方增补覆盖国家规则",
                 "local_rule": loc.rule_code,

@@ -49,6 +49,7 @@ class SampleOutcome:
     hallucination: bool = False        # 无出处的线索
     cross_gate_violation: bool = False  # 越权召回（跨闸门）
     needs_human: bool = False
+    execution_failed: bool = False   # 判定层抛异常 / 无法执行
     notes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -69,6 +70,7 @@ class SampleOutcome:
             "hallucination": self.hallucination,
             "cross_gate_violation": self.cross_gate_violation,
             "needs_human": self.needs_human,
+            "execution_failed": self.execution_failed,
             "notes": list(self.notes),
         }
 
@@ -106,6 +108,7 @@ def evaluate_sample(
     except Exception as exc:  # noqa: BLE001
         outcome.notes = (f"执行失败：{type(exc).__name__}: {exc}",)
         outcome.hallucination = False
+        outcome.execution_failed = True
         return outcome
 
     actual = tuple(clue.get("category") for clue in result.clues)
@@ -163,6 +166,7 @@ def run_offline_evaluation(
         o for o in outcomes if o.undetermined_expected != o.undetermined_actual
     ]
     evidence_bad = [o for o in outcomes if not o.evidence_complete]
+    execution_failed = [o for o in outcomes if o.execution_failed]
 
     expected_total = sum(len(o.expected_categories) for o in outcomes)
     actual_total = sum(len(o.actual_categories) for o in outcomes)
@@ -178,19 +182,44 @@ def run_offline_evaluation(
         hard_failures.append(f"越权召回（跨闸门）{len(cross_gate)} 例")
     if version_wrong:
         hard_failures.append(f"版本错用 {len(version_wrong)} 例")
+    # 判定层崩了：这条样本没有结论，等于该维度**未被验证**——
+    # 不能算"没问题"，也不能悄悄当通过。
+    if execution_failed:
+        hard_failures.append(f"判定层执行失败 {len(execution_failed)} 例")
+    # 漏报 / 误报 / 阻断与未判定判错：**同样是失败**。
+    # 此前这四类只进明细与 by_layer，不进 passed——
+    # 于是"实现一条线索都不出"也能拿到 passed=True，
+    # 一个永远通过的质量层比没有质量层更危险（R10-B2）。
+    if missed:
+        hard_failures.append(f"漏报（应报未报）{len(missed)} 例")
+    if false_positive:
+        hard_failures.append(f"误报（不应报却报）{len(false_positive)} 例")
+    if blocked_wrong:
+        hard_failures.append(f"阻断判定与金标不一致 {len(blocked_wrong)} 例")
+    if coverage_wrong:
+        hard_failures.append(f"未判定判定与金标不一致 {len(coverage_wrong)} 例")
+    # 空评测集：什么都没测，不能判"通过"
+    if not outcomes:
+        hard_failures.append("评测集为空，无任何样本被执行，不构成通过")
 
     # 阈值型硬指标（R8-B2）：PRD 12.2/12.3 的四项目标此前**一处都没进 passed 判定**，
     # 于是分类准确率 0.6667 也照样输出"通过"。一个永远通过的质量层比没有更危险。
     version_ok_rate = (len(outcomes) - len(version_wrong)) / len(outcomes) if outcomes else None
     evidence_ok_rate = (len(outcomes) - len(evidence_bad)) / len(outcomes) if outcomes else None
-    accuracy = matched_total / actual_total if actual_total else None
+    # 分类准确率的**分母必须是金标期望数**，不是实现产出数。
+    # 用实现产出数当分母时，实现少报线索会把分母一起缩小——
+    # 漏报越多，准确率反而越高，"全盲"能算出 100%（R10-B2）。
+    accuracy = matched_total / expected_total if expected_total else None
     threshold_checks: list[dict[str, Any]] = [
         {
             "name": "线索分类准确率",
             "target": f"≥ {CLASSIFICATION_ACCURACY_TARGET:.0%}",
             "actual": None if accuracy is None else round(accuracy, 4),
             "waived": accuracy is None,
-            "note": "无命中线索时不可计算，记为未覆盖而不是通过",
+            "note": (
+                "分母 = 金标期望线索数（不是实现产出数）——"
+                "用实现产出数当分母时，漏报会把分母缩小，全盲也能算出 100%"
+            ),
         },
         {
             "name": "依据完备率（可定位）",
@@ -209,6 +238,9 @@ def run_offline_evaluation(
     ]
     for check in threshold_checks:
         if check["waived"]:
+            # 无法计算的阈值**不等于达标**：明确记为"未覆盖"，并让整批不通过。
+            # 豁免项若被当成通过，就等于给自己开了一扇永远的门。
+            hard_failures.append(f"{check['name']}：{check['note']}（未覆盖）")
             continue
         value = check["actual"]
         if check["name"] == "线索分类准确率":

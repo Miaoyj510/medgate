@@ -50,6 +50,10 @@ SEED_DIR = Path(__file__).resolve().parent.parent / "seed"
 CASE = SEED_DIR / "case_sample.json"
 COST_ACTOR = "李医保"
 DRUG_ACTOR = "张药师"
+# 复议人（R10-B7③）：处理人必须是**原签核人之外**的同岗人员（回避），
+# 且角色来自资格表 —— 因此需要登记第二个医保办 / 药师。
+REVIEW_COST_ACTOR = "赵医保"
+REVIEW_DRUG_ACTOR = "孙药师"
 
 
 @pytest.fixture()
@@ -74,6 +78,8 @@ def session(monkeypatch):
             import_ddi_scope(SEED_DIR / "ddi_scope_sample.csv", s)
             register_signer(s, COST_ACTOR, ROLE_COST_REVIEWER)
             register_signer(s, DRUG_ACTOR, ROLE_CLINICAL_PHARMACIST)
+            register_signer(s, REVIEW_COST_ACTOR, ROLE_COST_REVIEWER)
+            register_signer(s, REVIEW_DRUG_ACTOR, ROLE_CLINICAL_PHARMACIST)
             s.commit()
             yield s
     finally:
@@ -239,7 +245,8 @@ def test_four_decisions_map_to_case_status(session):
     case_id, appeal_id, role = _appeal(session)
     build_evidence_pack(session, appeal_id)
     result = decide_appeal(session, appeal_id, decision="撤销线索",
-                           decided_by=DRUG_ACTOR if role == ROLE_CLINICAL_PHARMACIST else COST_ACTOR,
+                           decided_by=(REVIEW_DRUG_ACTOR if role == ROLE_CLINICAL_PHARMACIST
+                                       else REVIEW_COST_ACTOR),
                            decided_role=role, reason="临床必要性成立")
     assert result["ok"] is True
     assert result["case_status"] == CASE_G1_SIGNED_OVERRIDE
@@ -250,7 +257,7 @@ def test_upheld_decision_keeps_clue(session):
     _case_id, appeal_id, role = _appeal(session)
     build_evidence_pack(session, appeal_id)
     result = decide_appeal(session, appeal_id, decision="维持",
-                           decided_by=COST_ACTOR, decided_role=role, reason="原判成立")
+                           decided_by=REVIEW_COST_ACTOR, decided_role=role, reason="原判成立")
     assert result["ok"] is True
     assert result["case_status"] == CASE_G2_UPHELD
 
@@ -274,7 +281,7 @@ def test_rule_fix_does_not_publish_automatically(session):
     case_id, appeal_id, role = _appeal(session)
     build_evidence_pack(session, appeal_id)
     decide_appeal(session, appeal_id, decision="修正规则",
-                  decided_by=COST_ACTOR, decided_role=role, reason="规则有误")
+                  decided_by=REVIEW_COST_ACTOR, decided_role=role, reason="规则有误")
     decided = [e for e in audit_trail(session, case_id)
                if e["event"] == "appeal.decided"][0]
     assert decided["payload"]["rule_fix_published"] is False

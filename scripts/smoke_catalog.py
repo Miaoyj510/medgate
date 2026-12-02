@@ -183,6 +183,8 @@ def main() -> int:
         with db.session_scope() as s:
             register_signer(s, "李医保", "医保办审核员", source_ref="示例登记表")
             register_signer(s, "张药师", "临床药师", source_ref="示例登记表")
+            # 第二个医保办：复议处理人不得是原签核人（回避，R10-B7③）
+            register_signer(s, "赵医保", "医保办审核员", source_ref="示例登记表")
             opened = open_case(s, case_result, raw_case=case_input)
             case_id = opened["case_id"]
             s.flush()
@@ -220,7 +222,7 @@ def main() -> int:
             s.flush()
             decided = decide_appeal(
                 s, submitted["appeal_id"], decision="撤销线索",
-                decided_by="李医保", decided_role="医保办审核员",
+                decided_by="赵医保", decided_role="医保办审核员",
                 reason="临床必要性成立，撤销该线索",
             )
             s.flush()

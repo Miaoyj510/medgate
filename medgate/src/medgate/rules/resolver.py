@@ -1,0 +1,420 @@
+"""规则台账 → 判定层的接线（R10-B1）。
+
+本项目此前有**两套互不相通的规则号**：判定层 14 处 `rule_code` 取自 `codes.py`
+的硬编码常量（`COST-LIMIT-003`…），规则台账里的候选规则是 `COST-LIMIT-001`…，
+两套号交集只有 2 个。更严重的是台账与判定层**完全脱节**：
+
+  · `cost/gate.py`、`drugs/review.py` 对 `rules/` 零 import；
+  · `release()` / `rollback()` 没有 API / CLI 入口 → 生产规则集恒为空；
+  · 灰度字段 `scope_type` / `scope_value` 只写不读，"灰度发布"名不副实；
+  · 台账形式化出来的 DSL 从不参与真实判定；
+  · `release()` 默认 `effective_from = today` → 历史案件回放取不到当时的发布集。
+
+本模块是 R10-B1 的落点：
+
+  · `published_rules()`   —— 当日生效、且落在灰度范围内的发布规则；
+  · `resolve_for_check()` —— 按**规则族**解析正式规则号：属地优先、
+    同级多候选判歧义并排除（不取第一条）；
+  · `bind_clues()`        —— 把台账规则写回线索，并让台账 DSL 参与判定：
+    DSL 与内置依据口径不一致时，线索降为未判定（不给拒付结论）并进冲突清单。
+
+取不到台账规则时**回落内置常量**（线索仍可读），但在接线摘要里如实登记
+"该族尚无已发布规则"——台账与判定层脱节这件事必须看得见。
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from ..codes import (
+    GROUP_VIOLATION,
+    LIMIT_OVER,
+    RULE_CHECK_BY_CATEGORY,
+    RULE_FAMILY_BY_CHECK,
+    SCOPE_VIOLATION,
+)
+from .pipeline import Dsl, evaluate_dsl, production_rules
+from .registry import resolve_rule_code
+
+
+@dataclass(frozen=True)
+class PublishedRule:
+    """一条当日生效的已发布规则（台账 → 判定层的中间表示）。"""
+
+    rule_code: str
+    namespace: str
+    family: str | None
+    classification: str | None
+    region_code: str | None
+    priority: int
+    scope_type: str
+    scope_value: str | None
+    effective_from: date
+    official_no: str | None
+    anchors: tuple[str, ...]
+    dsl: Dsl | None
+    candidate_id: int
+    release_id: int
+
+    def matches_codes(self, codes: Any) -> bool:
+        """该规则的锚点是否覆盖本行编码。无锚点 = 适用于全部。"""
+        if not self.anchors:
+            return True
+        wanted = {str(c) for c in (codes or ()) if c}
+        return bool(wanted & set(self.anchors))
+
+
+@dataclass(frozen=True)
+class Resolution:
+    """某个判定点在某一时点解析到的生产规则。"""
+
+    rule_code: str | None = None
+    namespace: str | None = None
+    official_no: str | None = None
+    rule: PublishedRule | None = None
+    reason: str = ""
+    ambiguous: bool = False
+    candidates: tuple[str, ...] = ()
+
+
+def _rule_quote(candidate: Any) -> str:
+    """台账规则的原文（线索的"依据原文"必须来自规则，不能由判定层编）。"""
+    return (getattr(candidate, "source_clause_text", None)
+            or getattr(candidate, "rule_name", None) or "")
+
+
+def _rule_source(candidate: Any) -> str:
+    return (getattr(candidate, "source_ref", None)
+            or "规则台账（rule_candidate）")
+
+
+def _parse_anchors(raw: str | None) -> tuple[str, ...]:
+    """「对应编码」列 → 锚点集合（逗号 / 分号 / 顿号分隔）。"""
+    if not raw:
+        return ()
+    parts = [p.strip() for p in str(raw).replace("；", ",").replace(";", ",")
+             .replace("、", ",").split(",")]
+    return tuple(p for p in parts if p)
+
+
+def published_rules(
+    session: Session,
+    day: date | None = None,
+    *,
+    department: str | None = None,
+) -> list[PublishedRule]:
+    """当日生效、且落在灰度范围内的已发布规则。"""
+    day = day or date.today()
+    out: list[PublishedRule] = []
+    # 灰度范围在 production_rules 里就地过滤（R10-B1）
+    table = production_rules(session, day, department=department)
+    for key, entry in table.items():
+        if key == "__ambiguous__":
+            continue
+        release = entry["release"]
+        candidate = entry["candidate"]
+        scope_type = release.scope_type or "global"
+        dsl: Dsl | None = None
+        if candidate.dsl_json:
+            try:
+                dsl = Dsl.from_dict(json.loads(candidate.dsl_json))
+            except (ValueError, TypeError, KeyError):
+                dsl = None
+        official = resolve_rule_code(session, candidate.rule_code, day)
+        out.append(PublishedRule(
+            rule_code=candidate.rule_code,
+            namespace=candidate.namespace or "CN",
+            family=candidate.rule_family,
+            classification=candidate.classification,
+            region_code=candidate.region_code,
+            priority=candidate.priority or 10,
+            scope_type=scope_type,
+            scope_value=release.scope_value,
+            effective_from=release.effective_from,
+            official_no=(official or {}).get("official_no"),
+            anchors=_parse_anchors(candidate.code_anchors),
+            dsl=dsl,
+            candidate_id=candidate.id,
+            release_id=release.id,
+        ))
+    return out
+
+
+def _locality(rule: PublishedRule, region_codes: tuple[str, ...]) -> int:
+    """属地优先排序：0 = 属地命中，1 = 国家规则，2 = 其他属地。"""
+    namespace = rule.namespace or ""
+    if namespace.startswith("LOCAL-"):
+        parts = namespace.split("-")
+        local_region = parts[1] if len(parts) > 1 else ""
+        if region_codes and local_region and local_region in region_codes:
+            return 0
+        if rule.region_code and region_codes and rule.region_code in region_codes:
+            return 0
+        return 2
+    if rule.region_code and region_codes and rule.region_code in region_codes:
+        return 0
+    return 1
+
+
+def resolve_for_check(
+    session: Session,
+    day: date | None = None,
+    *,
+    family: str,
+    codes: Any = None,
+    regions: tuple[str, ...] = (),
+    department: str | None = None,
+) -> Resolution:
+    """按规则族解析当日生效的生产规则。
+
+    顺序：台账是否发布 → 锚点是否覆盖本行 → 属地优先 → 同级是否唯一。
+    任何一步无法唯一确定，都**不给规则**（宁可回落内置常量并登记未发布）。
+    """
+    day = day or date.today()
+    rules = [r for r in published_rules(session, day, department=department)
+             if r.family == family]
+    if not rules:
+        return Resolution(reason=f"规则族 {family} 尚无已发布的生产规则")
+    if codes:
+        anchored = [r for r in rules if r.anchors]
+        if anchored:
+            hit = [r for r in anchored if r.matches_codes(codes)]
+            if not hit:
+                return Resolution(
+                    reason=f"已发布的 {family} 规则均未覆盖本行编码，未唯一确定")
+            rules = hit
+    region_codes = tuple(r for r in regions if r)
+    if not region_codes:
+        # 属地不明时不得套用属地增补规则（属地优先的前提是知道属地）
+        national = [r for r in rules if not (r.namespace or "").startswith("LOCAL-")]
+        if not national:
+            return Resolution(reason=f"规则族 {family} 只有属地增补规则，而案件属地未确认")
+        rules = national
+    ranks = [_locality(r, region_codes) for r in rules]
+    best = min(ranks)
+    group = [r for r, k in zip(rules, ranks) if k == best]
+    if len(group) > 1:
+        return Resolution(
+            reason=f"规则族 {family} 有 {len(group)} 条同级候选，未唯一确定",
+            ambiguous=True,
+            candidates=tuple(f"{r.rule_code}::{r.namespace}" for r in group),
+        )
+    rule = group[0]
+    return Resolution(
+        rule_code=rule.rule_code,
+        namespace=rule.namespace,
+        official_no=rule.official_no,
+        rule=rule,
+        reason="",
+    )
+
+
+# 台账规则族 → 线索类别。
+# 只有**能构造出事实**的族才允许台账直接产出线索；其余族台账只参与
+# 规则号接线与口径交叉核对（不凭空造线索）。
+FAMILY_CATEGORY: dict[str, str] = {
+    "COST-LIMIT": LIMIT_OVER,
+    "COST-SCOPE": SCOPE_VIOLATION,
+}
+
+
+@dataclass(frozen=True)
+class LedgerHit:
+    """台账规则在某一费用明细上的命中。"""
+
+    family: str
+    rule_code: str
+    namespace: str
+    official_no: str | None
+    subject_ref: str
+    quote: str
+    source_ref: str
+    detail: dict[str, Any] = field(default_factory=dict)
+
+
+class LedgerEvaluator:
+    """台账规则求值器：把已发布规则按行求值。
+
+    · 规则解析（族 → 唯一规则）带缓存，避免每行都去查库；
+    · DSL 事实由调用方按行提供（费用侧：line.price / line.unit / line.spec /
+      price.limit / scope.elements）；
+    · 命中只对 `FAMILY_CATEGORY` 里的族产出线索 —— 台账不得凭空造线索类别。
+    """
+
+    def __init__(
+        self,
+        session: Session,
+        *,
+        day: date,
+        regions: tuple[str, ...] = (),
+        department: str | None = None,
+    ) -> None:
+        self.session = session
+        self.day = day
+        self.regions = regions
+        self.department = department
+        self._cache: dict[tuple[str, str], Resolution] = {}
+
+    def resolve(self, family: str, subject_ref: str, codes: Any) -> Resolution:
+        key = (family, subject_ref)
+        if key not in self._cache:
+            self._cache[key] = resolve_for_check(
+                self.session, self.day, family=family, codes=codes,
+                regions=self.regions, department=self.department,
+            )
+        return self._cache[key]
+
+    def hits_for_line(
+        self,
+        family: str,
+        subject_ref: str,
+        facts: dict[str, Any],
+        codes: Any = None,
+    ) -> list[LedgerHit]:
+        """某一行上，已发布规则的 DSL 是否命中。"""
+        category = FAMILY_CATEGORY.get(family)
+        if category is None:
+            return []
+        res = self.resolve(family, subject_ref, codes)
+        if res.rule is None or res.rule.dsl is None:
+            return []
+        try:
+            hit = evaluate_dsl(res.rule.dsl, facts)
+        except (TypeError, ValueError):
+            return []
+        if not hit:
+            return []
+        candidate = res.rule
+        return [LedgerHit(
+            family=family,
+            rule_code=res.rule_code or "",
+            namespace=res.namespace or "CN",
+            official_no=res.official_no,
+            subject_ref=subject_ref,
+            quote=_rule_quote(candidate),
+            source_ref=_rule_source(candidate),
+            detail={
+                "dsl": res.rule.dsl.to_dict(),
+                "facts": {k: v for k, v in facts.items() if v is not None},
+                "category": category,
+                "official_no": res.official_no,
+            },
+        )]
+
+
+def fee_line_facts(line: dict[str, Any], limit_price: Any = None) -> dict[str, Any]:
+    """费用明细 → 台账 DSL 可求值的事实。
+
+    变量名与 `rules.pipeline.FIELD_SOURCE` 一致：line.price / line.unit /
+    line.spec / price.limit。
+    """
+    return {
+        "line.price": line.get("price"),
+        "line.unit": line.get("unit"),
+        "line.spec": line.get("spec"),
+        "price.limit": limit_price,
+    }
+
+
+@dataclass
+class RuleBindingSummary:
+    """台账接线摘要：判定层与台账的关系一眼看得见。"""
+
+    resolved: dict[str, Any] = field(default_factory=dict)
+    unpublished: list[str] = field(default_factory=list)
+    ambiguous: list[dict[str, Any]] = field(default_factory=list)
+    conflicts: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "resolved": dict(self.resolved),
+            "unpublished": list(self.unpublished),
+            "ambiguous": list(self.ambiguous),
+            "conflicts": list(self.conflicts),
+            "bound": bool(self.resolved),
+        }
+
+
+def bind_clues(
+    session: Session,
+    clues: list[dict[str, Any]],
+    *,
+    day: date,
+    facts_by_ref: dict[str, dict[str, Any]] | None = None,
+    codes_by_ref: dict[str, Any] | None = None,
+    regions: tuple[str, ...] = (),
+    department: str | None = None,
+) -> RuleBindingSummary:
+    """把台账规则接到线索上（规则号、命名空间、台账号、DSL 结论）。
+
+    · 解析到规则 → 线索的 `rule_code` 换成台账正式规则号，并记命名空间与台账号；
+    · 解析不到 → 保留内置默认规则号，在摘要里登记"该族未发布/不唯一"；
+    · 台账 DSL 与内置依据口径冲突 → 线索降为**未判定**（不给拒付结论），
+      冲突进 `conflicts`，等规则维护岗裁决。
+    """
+    summary = RuleBindingSummary()
+    cache: dict[tuple[str, str], Resolution] = {}
+    for clue in clues:
+        category = clue.get("category")
+        check = RULE_CHECK_BY_CATEGORY.get(category or "")
+        if not check:
+            continue
+        family = RULE_FAMILY_BY_CHECK[check]
+        ref = str(clue.get("subject_ref") or "")
+        key = (family, ref)
+        res = cache.get(key)
+        if res is None:
+            res = resolve_for_check(
+                session, day, family=family,
+                codes=(codes_by_ref or {}).get(ref),
+                regions=regions, department=department,
+            )
+            cache[key] = res
+        if res.rule is None:
+            clue["rule_binding"] = "台账未解析"
+            clue["rule_binding_reason"] = res.reason
+            if res.ambiguous:
+                summary.ambiguous.append({
+                    "family": family, "reason": res.reason,
+                    "candidates": list(res.candidates),
+                })
+            elif family not in summary.unpublished:
+                summary.unpublished.append(family)
+            continue
+        rule = res.rule
+        clue["rule_code"] = res.rule_code
+        clue["rule_namespace"] = res.namespace
+        if res.official_no:
+            clue["rule_official_no"] = res.official_no
+        clue["rule_binding"] = "台账发布"
+        summary.resolved[family] = {
+            "rule_code": res.rule_code,
+            "namespace": res.namespace,
+            "official_no": res.official_no,
+        }
+        if rule.dsl is None or not facts_by_ref:
+            continue
+        facts = facts_by_ref.get(ref)
+        if facts is None:
+            continue
+        try:
+            hit = evaluate_dsl(rule.dsl, facts)
+        except (TypeError, ValueError):
+            continue
+        clue["rule_dsl_hit"] = hit
+        if not hit and clue.get("group") == GROUP_VIOLATION:
+            reason = (f"台账规则 {rule.rule_code}（{rule.namespace}）的条件在本行不成立，"
+                      "与内置依据口径不一致，需规则维护岗裁决")
+            clue["undetermined_reason"] = clue.get("undetermined_reason") or reason
+            clue["rule_conflict"] = True
+            summary.conflicts.append({
+                "family": family, "rule_code": rule.rule_code,
+                "namespace": rule.namespace, "subject_ref": ref,
+            })
+    summary.unpublished.sort()
+    return summary

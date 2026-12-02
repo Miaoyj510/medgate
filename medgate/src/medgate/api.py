@@ -22,12 +22,12 @@ from urllib.parse import unquote
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
 from .codes import OUTPUT_DISCLAIMER, ROLE_RULE_MAINTAINER
 from .config import get_settings
-from .db import check_connection, session_scope
+from .db import session_scope
 
 DEFAULT_LIMIT = 500
 
@@ -37,6 +37,18 @@ DEFAULT_LIMIT = 500
 class VersionKeyIn(BaseModel):
     region: str = Field(..., description="参保地，形如 江西-南昌")
     service_date: str = Field(..., description="就诊日期 YYYY-MM-DD")
+
+    @field_validator("service_date")
+    @classmethod
+    def _check_service_date(cls, v: str) -> str:
+        """日期格式错要返 422 + 可读原因，不是 500（R10-S22）。"""
+        from .catalog.version import parse_service_date
+
+        try:
+            parse_service_date(v)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
+        return v
 
 
 class CatalogQueryIn(VersionKeyIn):
@@ -112,6 +124,18 @@ class AppealDecisionIn(BaseModel):
     reason: str = Field(..., min_length=1)
 
 
+class RuleReleaseIn(BaseModel):
+    """发布 / 灰度一条候选规则（R10-B1：此前 release() 无任何入口）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    namespace: str | None = Field(default=None, description="命名空间，默认 CN")
+    scope_type: str = Field(default="global", description="global / family / dept")
+    scope_value: str | None = None
+    effective_from: str | None = Field(default=None, description="默认取候选规则自身生效日")
+    version: str | None = None
+
+
 # ============================= 依赖与身份 =============================
 
 def get_session():
@@ -123,18 +147,35 @@ def get_session():
 def resolve_actor(
     session: Session = Depends(get_session),
     x_actor: str | None = Header(default=None, alias="X-Actor"),
+    x_token: str | None = Header(default=None, alias="X-Token"),
 ) -> dict[str, Any]:
     """由服务端解析调用方身份与角色。
 
-    没带 `X-Actor` → 401；带了但资格表里没有 → 403。
-    角色**只来自服务端**，接口层没有 `role` 入参。
+    **身份必须有凭据**（R10-B7）：此前只凭 `X-Actor` 明文头查资格表 ——
+    任何人冒用已登记名（例如"李医保"）就能签 cost / drug。
+    现在必须同时出示 `X-Token`，令牌解析出的账户就是调用方身份：
+    不带令牌 → 401；令牌无效 / 停用 / 过期 → 403；
+    `X-Actor` 与令牌对应账户不一致 → 403（不接受调用方自报身份）。
+
+    角色**只来自服务端**（签核资格表），接口层没有 `role` 入参。
     """
-    if not x_actor:
-        raise HTTPException(status_code=401, detail="缺少 X-Actor 请求头")
+    from .auth import resolve_credential
     from .orchestration.signoff import actor_roles
 
-    # 请求头只能是 ASCII，中文账户名按百分号编码传输（RFC 8187 思路）
-    actor = unquote(x_actor, encoding="utf-8", errors="replace").strip()
+    if not x_token:
+        raise HTTPException(status_code=401, detail=(
+            "缺少接口凭据：请在请求头携带 X-Token"
+            "（令牌由 medgate register-credential 签发）"))
+    credential = resolve_credential(session, x_token)
+    if credential is None:
+        raise HTTPException(status_code=403, detail="接口凭据无效或已过期")
+    actor = credential.actor
+    if x_actor:
+        # 请求头只能是 ASCII，中文账户名按百分号编码传输（RFC 8187 思路）
+        declared = unquote(x_actor, encoding="utf-8", errors="replace").strip()
+        if declared and declared != actor:
+            raise HTTPException(status_code=403, detail=(
+                "X-Actor 与凭据对应的账户不一致，拒绝按自报身份执行"))
     roles = actor_roles(session, actor)
     if not roles:
         raise HTTPException(
@@ -146,22 +187,23 @@ def resolve_actor(
 
 # ============================= 应用工厂 =============================
 
-def _check_schema() -> tuple[bool, str, list[str]]:
-    """数据库可达性 + 关键表齐备（启动时算一次基线，就绪探针每次复核）。"""
-    from sqlalchemy import inspect as sa_inspect
+def _check_schema() -> tuple[bool, str, list[str], list[str]]:
+    """数据库可达性 + **表与列**齐备（启动时算一次基线，就绪探针每次复核）。
 
-    from .models import Base
+    只比表名是不够的：`create_all` 只建缺失的表、**不给已有的表加列**，
+    老库升到 HEAD 后建表检查全绿，每个写请求却报 `no such column`（R10-B12）。
+    """
+    from .db import get_engine
+    from .schema import check_schema
 
-    ok, detail = check_connection()
-    if not ok:
-        return False, detail, []
-    try:
-        with session_scope() as session:
-            existing = set(sa_inspect(session.get_bind()).get_table_names())
-        return True, detail, sorted(set(Base.metadata.tables) - existing)
-    except Exception as exc:  # noqa: BLE001
-        # 读不到表结构本身就是一种不可就绪状态，原因要带出来（只给异常类型，不带连接串）
-        return False, f"表结构检查失败（{type(exc).__name__}）", sorted(Base.metadata.tables)
+    ok, detail, diff = check_schema(get_engine())
+    missing = list(diff.missing_tables)
+    missing_columns = [
+        f"{table}.{column}"
+        for table, columns in sorted(diff.missing_columns.items())
+        for column in columns
+    ]
+    return ok, detail, missing, missing_columns
 
 
 @asynccontextmanager
@@ -173,11 +215,12 @@ async def _lifespan(app: FastAPI):
     看起来像系统坏了，其实是 schema 没准备好。这里把这件事显式暴露：
     缺表即 `/ready` 返回 503，容器探针据此不放流量进来。
     """
-    ok, detail, missing = _check_schema()
+    ok, detail, missing, missing_columns = _check_schema()
     app.state.db_ok = ok
     app.state.db_detail = detail
     app.state.missing_tables = missing
-    app.state.schema_ready = ok and not missing
+    app.state.missing_columns = missing_columns
+    app.state.schema_ready = ok and not missing and not missing_columns
     yield
 
 
@@ -212,18 +255,28 @@ def create_app() -> FastAPI:
     @app.get("/health")
     def health() -> dict[str, Any]:
         settings = get_settings()
-        ok = bool(getattr(app.state, "db_ok", False))
         missing = list(getattr(app.state, "missing_tables", []))
+        missing_columns = list(getattr(app.state, "missing_columns", []))
+        ready = bool(getattr(app.state, "schema_ready", False))
         return {
-            "status": "ok" if (ok and not missing) else "degraded",
+            "status": "ok" if ready else "degraded",
+            # /health 是 **liveness**（进程还活着），/ready 才是 readiness
+            # （库可达且表结构齐备，每次请求实时复核）。此前两者口径不一致，
+            # 运维容易把 liveness 当 readiness（R10-S21）。
+            "liveness": True,
+            "readiness_endpoint": "/ready",
             "database": getattr(app.state, "db_detail", "未检查"),
-            "schema_ready": bool(getattr(app.state, "schema_ready", False)),
+            "schema_ready": ready,
             "missing_tables": missing[:8],
             "missing_table_count": len(missing),
+            "missing_columns": missing_columns[:8],
+            "missing_column_count": len(missing_columns),
             "app_env": settings.app_env,
             "llm_enabled": settings.llm_enabled,
             "config": settings.public_fingerprint(),
-            "hint": "" if not missing else "跑 python -m medgate.serve 建表并按需灌种子",
+            "hint": ("" if ready else
+                     "跑 python scripts/migrate_s2.py --apply 补齐表结构；"
+                     "再跑 python -m medgate.serve 建表并按需灌种子"),
         }
 
     @app.get("/ready")
@@ -232,18 +285,26 @@ def create_app() -> FastAPI:
 
         不能只在启动时算一次：数据库启动后挂掉时，探针必须翻红。
         """
-        ok, detail, missing = _check_schema()
+        ok, detail, missing, missing_columns = _check_schema()
         app.state.db_ok = ok
         app.state.db_detail = detail
         app.state.missing_tables = missing
-        app.state.schema_ready = ok and not missing
+        app.state.missing_columns = missing_columns
+        app.state.schema_ready = ok and not missing and not missing_columns
         if not app.state.schema_ready:
             missing = list(getattr(app.state, "missing_tables", []))
+            missing_columns = list(getattr(app.state, "missing_columns", []))
+            parts: list[str] = []
+            if missing:
+                parts.append(f"缺 {len(missing)} 张表：" + "、".join(missing[:5])
+                             + ("…" if len(missing) > 5 else ""))
+            if missing_columns:
+                parts.append(f"缺 {len(missing_columns)} 个列："
+                             + "、".join(missing_columns[:5])
+                             + ("…" if len(missing_columns) > 5 else "")
+                             + "（请跑 python scripts/migrate_s2.py --apply）")
             raise HTTPException(status_code=503, detail=(
-                detail if not ok
-                else f"表结构未就绪，缺 {len(missing)} 张表："
-                     + "、".join(missing[:5]) + ("…" if len(missing) > 5 else "")
-            ))
+                detail if not ok else "表结构未就绪，" + "；".join(parts)))
         return {"status": "ready"}
 
     # ---------- 版本键与目录 ----------
@@ -368,16 +429,33 @@ def create_app() -> FastAPI:
         from .orchestration.signoff import open_case
 
         case = payload.model_dump()
-        case.update(payload.model_extra or {})
+        # 未声明字段**不混进**案件本体（R10-S20）：此前 `case.update(model_extra)`
+        # 让调用方传的任意字段原样落进 case_record.raw_json（证据包第一层 + 回放）。
+        # 现在单独收进 `extra_fields`，既保留原始材料，又不会与声明字段混淆。
+        extra_fields = dict(payload.model_extra or {})
+        if extra_fields:
+            case["extra_fields"] = extra_fields
         result = run_case(case, session=session)
         body = result.to_dict()
         opened = open_case(session, result, raw_case=case)
         body["persist"] = opened
         if result.status == "blocked":
-            # 硬阻断：409，且不返回可用结论
+            # 硬阻断：409，且不返回可用结论。
+            #
+            # **阻断件也要留痕**（PRD 8.11「全部操作留痕」，R10-B13）：
+            # 此前这里直接抛 409，异常沿 session_scope 退出 → `session.rollback()`，
+            # 刚写的卷宗与审计**一个字节都没落库**，而响应体里的 `persist.ok`
+            # 仍然是 true —— 调用方以为已挂卷，后续签核 / 申诉却"案件不存在"。
+            # 现在先把事务提交，再返回 409；`persist` 如实反映提交结果。
+            session.commit()
+            body["persist"] = {
+                **opened,
+                "committed": True,
+                "note": "硬阻断件已入卷留痕（PRD 8.11），但不进入双岗签核流程",
+            }
             raise HTTPException(status_code=409, detail={
                 "code": "BLOCKED", "hard_blocks": list(result.hard_blocks),
-                "result": body,
+                "result": body, "persist": body["persist"],
             })
         if result.status == "degraded":
             response.status_code = 202
@@ -420,9 +498,21 @@ def create_app() -> FastAPI:
     def waive_case(case_id: str, payload: WaiveIn,
                    identity: dict = Depends(resolve_actor),
                    session: Session = Depends(get_session)):
-        from .orchestration.signoff import waive_gate
+        from .orchestration.signoff import GATE_ROLE, waive_gate
 
-        role = _role_for_gate(payload.gate, identity["roles"])
+        # 免除声明由**对侧岗位或规则维护岗**作出（R10-B7④）：
+        # 被免除那一岗自己声明"我没内容"等于自己给自己免签。
+        if payload.gate not in GATE_ROLE:
+            raise HTTPException(status_code=422, detail={
+                "detail": f"免除声明的闸门只能是 cost / drug，收到 {payload.gate!r}"})
+        other_role = (GATE_ROLE["drug"] if payload.gate == "cost" else GATE_ROLE["cost"])
+        role = next((r for r in identity["roles"]
+                     if r in (other_role, ROLE_RULE_MAINTAINER)), None)
+        if role is None:
+            raise HTTPException(status_code=403, detail={
+                "detail": f"「{payload.gate}」侧的免除声明只能由对侧岗位「{other_role}」"
+                          f"或规则维护岗作出，当前账户登记角色为 "
+                          f"{'/'.join(identity['roles']) or '（无）'}"})
         result = waive_gate(session, case_id, gate=payload.gate,
                             actor=identity["actor"], role=role, reason=payload.reason)
         return _gate_response(result)
@@ -473,9 +563,23 @@ def create_app() -> FastAPI:
         return _gate_response(result, created=True)
 
     @app.post("/appeals/{appeal_id}/evidence-pack")
-    def build_pack(appeal_id: int, session: Session = Depends(get_session)):
-        from .orchestration.appeal import build_evidence_pack
+    def build_pack(appeal_id: int, identity: dict = Depends(resolve_actor),
+                   session: Session = Depends(get_session)):
+        """组装证据包。
 
+        **必须带身份**（R10-B7②）：此前这个端点**没有挂** `resolve_actor`，
+        与相邻的 `/decision` 端点一比就能看出来 —— 任何人都能取证据包
+        并推动案件状态。证据包是申诉复核的输入，不是公开数据。
+        """
+        from .orchestration.appeal import appeal_status, build_evidence_pack
+
+        status = appeal_status(session, appeal_id)
+        required_role = status.get("required_role")
+        if required_role and required_role not in identity["roles"] \
+                and ROLE_RULE_MAINTAINER not in identity["roles"]:
+            raise HTTPException(status_code=403, detail=(
+                f"组装该申诉的证据包要求角色「{required_role}」，"
+                f"当前账户登记角色为 {'/'.join(identity['roles']) or '（无）'}"))
         result = build_evidence_pack(session, appeal_id)
         if not result.get("ok") and result.get("hard_block") == "HB-10":
             raise HTTPException(status_code=409, detail=result)
@@ -487,8 +591,15 @@ def create_app() -> FastAPI:
                                session: Session = Depends(get_session)):
         from .orchestration.appeal import appeal_status, decide_appeal
 
+        # 复议角色**不能取申诉单自身的 required_role**（R10-B7③）：
+        # 那样传进来的校验恒真 —— 任何在册账户都能终审。
+        # 现在由服务端拿调用者在资格表里的**真实角色**去校验。
         current = appeal_status(session, appeal_id)
-        role = current.get("required_role") or identity["roles"][0]
+        role = next(
+            (r for r in identity["roles"]
+             if r == current.get("required_role") or r == ROLE_RULE_MAINTAINER),
+            identity["roles"][0],
+        )
         result = decide_appeal(
             session, appeal_id, decision=payload.decision,
             decided_by=identity["actor"], decided_role=role, reason=payload.reason,
@@ -528,6 +639,100 @@ def create_app() -> FastAPI:
             "note": "同码不同命名空间并存；同命名空间多候选不纳入并列出（R8-B6）",
         }
 
+    @app.post("/rules/{rule_code}/release")
+    def release_rule_endpoint(rule_code: str, payload: RuleReleaseIn,
+                               identity: dict = Depends(resolve_actor),
+                               session: Session = Depends(get_session)):
+        """发布 / 灰度一条已确认的候选规则。
+
+        只有**规则维护岗**可以发布：发布权与签核权必须分开（R10-B1）。
+        """
+        from .rules import release_rule
+
+        _require_role(identity, ROLE_RULE_MAINTAINER)
+        effective_from = None
+        if payload.effective_from:
+            from .catalog.importer import _parse_date
+
+            effective_from = _parse_date(payload.effective_from)
+            if effective_from is None:
+                raise HTTPException(status_code=422, detail={
+                    "detail": f"生效日期无法解析：{payload.effective_from!r}"})
+        result = release_rule(
+            session,
+            rule_code=rule_code,
+            namespace=payload.namespace,
+            scope_type=payload.scope_type,
+            scope_value=payload.scope_value,
+            effective_from=effective_from,
+            released_by=identity["actor"],
+            version=payload.version,
+        )
+        return _gate_response(result)
+
+    @app.post("/rules/releases/{release_id}/rollback")
+    def rollback_rule_endpoint(release_id: int, payload: ReasonIn,
+                               identity: dict = Depends(resolve_actor),
+                               session: Session = Depends(get_session)):
+        """回滚一条发布（FR-RULE-04）。"""
+        from .rules import rollback_release
+
+        _require_role(identity, ROLE_RULE_MAINTAINER)
+        result = rollback_release(session, release_id=release_id, reason=payload.reason)
+        return _gate_response(result)
+
+
+    # ---------- 影子运行 / 看板 / 回放（R10-S9：这些能力此前"到库为止"）----------
+
+    @app.get("/rules/board")
+    def rules_board(session: Session = Depends(get_session)):
+        """规则迭代看板（FR-APPEAL-05）。"""
+        from .rules import rule_iteration_board
+
+        return rule_iteration_board(session)
+
+    @app.get("/rules/false-positives")
+    def rules_false_positives(threshold: float = 0.3, min_samples: int = 3,
+                              session: Session = Depends(get_session)):
+        """疑似误报规则清单（FR-RULE-06）。"""
+        from .rules import suspected_false_positives
+
+        return {"rules": suspected_false_positives(
+            session, threshold=threshold, min_samples=min_samples)}
+
+    @app.post("/shadow/run")
+    def shadow_run(payload: CaseIn, session: Session = Depends(get_session)):
+        """影子运行一次（只记录命中，不干预判定）。"""
+        from .evaluation import run_shadow
+
+        case = payload.model_dump()
+        extra_fields = dict(payload.model_extra or {})
+        if extra_fields:
+            case["extra_fields"] = extra_fields
+        return run_shadow(session, case)
+
+    @app.get("/shadow/summary")
+    def shadow_summary_endpoint(session: Session = Depends(get_session)):
+        """影子运行汇总（命中分布与差异统计）。"""
+        from .evaluation import shadow_summary
+
+        return shadow_summary(session)
+
+    @app.get("/cases/{case_id}/notifications")
+    def case_notifications(case_id: str, session: Session = Depends(get_session)):
+        """某案件的通知清单（FR-GATE-02 双向提醒）。"""
+        from .orchestration.signoff import notifications_for
+
+        return {"case_id": case_id, "notifications": notifications_for(session, case_id)}
+
+    @app.post("/cases/{case_id}/replay")
+    def replay_case_endpoint(case_id: str, identity: dict = Depends(resolve_actor),
+                             session: Session = Depends(get_session)):
+        """按任意时点重建当时的规则版本、目录版本与签核轨迹（FR-GATE-04）。"""
+        from .orchestration.signoff import replay_case
+
+        return replay_case(session, case_id)
+
     @app.post("/evaluation/offline")
     def evaluation_offline(session: Session = Depends(get_session)):
         from .evaluation import build_evaluation_set, run_offline_evaluation
@@ -543,7 +748,12 @@ def create_app() -> FastAPI:
 
         src_root = _Path(__file__).resolve().parents[3]
         case = payload.model_dump()
-        case.update(payload.model_extra or {})
+        # 未声明字段**不混进**案件本体（R10-S20）：此前 `case.update(model_extra)`
+        # 让调用方传的任意字段原样落进 case_record.raw_json（证据包第一层 + 回放）。
+        # 现在单独收进 `extra_fields`，既保留原始材料，又不会与声明字段混淆。
+        extra_fields = dict(payload.model_extra or {})
+        if extra_fields:
+            case["extra_fields"] = extra_fields
         with session_scope() as session:
             return run_adversarial_suite(session, case, src_root=src_root)
 
@@ -568,6 +778,16 @@ def _require_version(session: Session, region: str, service_date: str):
             "candidates": list(key.catalog_candidates),
         })
     return key
+
+
+def _require_role(identity: dict[str, Any], role: str) -> str:
+    """要求当前账户具备指定角色，否则 403（RB-9 / R10-B7）。"""
+    roles = identity.get("roles") or []
+    if role not in roles:
+        raise HTTPException(status_code=403, detail={
+            "detail": f"该操作要求角色「{role}」，"
+                      f"当前账户登记角色为 {'/'.join(roles) or '（无）'}"})
+    return role
 
 
 def _role_for_gate(gate: str, roles: list[str]) -> str:

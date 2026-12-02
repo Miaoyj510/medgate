@@ -89,6 +89,10 @@ class RuleCandidate(Base):
     namespace: Mapped[str | None] = mapped_column(String(64))       # LOCAL-统筹区-年份-序号
     region_code: Mapped[str | None] = mapped_column(String(32))
     priority: Mapped[int] = mapped_column(Integer, default=10)
+    # 候选规则自身的生效日：发布时**默认从这一天生效**（R10-B1）。
+    # 此前 release() 默认取 date.today()，历史案件按就诊日回放时
+    # 取不到当时的发布集，FR-GATE-04「重建当时规则版本」落空。
+    effective_from: Mapped[date | None] = mapped_column(Date)
     classification: Mapped[str] = mapped_column(String(16), default=CLASS_UNCLASSIFIED)
     boundary_flag: Mapped[bool] = mapped_column(default=False)
     dsl_json: Mapped[str | None] = mapped_column(Text)             # S5 条件形式化

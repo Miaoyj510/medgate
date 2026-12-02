@@ -100,6 +100,9 @@ class SignoffRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime)
 
 
+CASE_BLOCKED = "BLOCKED"
+
+
 class SignerRegistry(Base):
     """签核人资格表（HB-9「含代签」的落地依据，R7-B4）。
 
@@ -119,6 +122,32 @@ class SignerRegistry(Base):
     source_ref: Mapped[str | None] = mapped_column(String(256))
     effective_from: Mapped[date | None] = mapped_column(Date)
     effective_to: Mapped[date | None] = mapped_column(Date)
+
+
+class ApiCredential(Base):
+    """接口调用凭据（token → 账户，R10-B7）。
+
+    此前接口身份只凭 `X-Actor` 明文头查资格表 —— 任何人冒用已登记名
+    （例如"李医保"）就能签 cost / drug，成本侧与用药侧结论都可被代签。
+
+    现在：调用方必须出示本表登记的凭据，且**凭据与账户一一对应**；
+    凭据只存哈希（sha256），不存明文，泄露的库也拿不到可用令牌。
+    """
+
+    __tablename__ = "api_credential"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_api_credential_token"),
+        Index("ix_api_credential_actor", "actor"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    actor: Mapped[str] = mapped_column(String(64))
+    token_hash: Mapped[str] = mapped_column(String(64))
+    label: Mapped[str | None] = mapped_column(String(128))
+    effective_from: Mapped[date | None] = mapped_column(Date)
+    effective_to: Mapped[date | None] = mapped_column(Date)
+    active: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
 
 class AuditEvent(Base):

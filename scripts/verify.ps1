@@ -44,11 +44,13 @@ if ($needCreate) {
     Write-Host "[1/5] 创建虚拟环境（Python >= 3.11）"
     Remove-Item $venv -Recurse -Force -ErrorAction SilentlyContinue
     & $base.Exe @($base.Args + @("-m", "venv", $venv))
+    if ($LASTEXITCODE -ne 0) { Write-Error "创建虚拟环境失败"; Pop-Location; exit 1 }
 }
 $py = $venvPy
 
 Write-Host "[2/5] 安装依赖"
 & $py -m pip install --quiet --disable-pip-version-check -e "./medgate[dev]"
+if ($LASTEXITCODE -ne 0) { Write-Error "依赖安装失败（退出码 $LASTEXITCODE）"; Pop-Location; exit 1 }
 
 Write-Host "[3/5] 静态检查 ruff"
 & $py -m ruff check medgate/src medgate/tests

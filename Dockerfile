@@ -32,8 +32,11 @@ RUN useradd --create-home --shell /usr/sbin/nologin medgate \
  && chown -R medgate:medgate /app /data
 USER medgate
 
-ENV DATABASE_URL=postgresql+psycopg://medgate:medgate@db:5432/medgate \
-    MEDGATE_WORKERS=0 \
+# **不烤入库口令**（R10-S24①）：此前镜像 ENV 里写死了
+# `postgresql+psycopg://medgate:medgate@db:5432/medgate`，
+# `docker inspect` 就能看到弱口令，与 PRD 13.8.9 自述的红线相违。
+# DATABASE_URL 由编排层通过环境变量注入。
+ENV MEDGATE_WORKERS=0 \
     API_HOST=0.0.0.0 \
     API_PORT=8000
 

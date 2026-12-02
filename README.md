@@ -6,7 +6,7 @@
 > **第二道闸门核「药」**：配伍禁忌、剂量异常、适应症是否越界。
 > **系统只出线索与依据，结论由药师与医保办给出，全过程留痕可回放。**
 
-本仓库是**求职作品集**项目：一份完整的 PRD（14 章、42 条 FR + 19 条 NFR 编号化）+ 可运行的实现工程（14 个增量，270 条用例，经 8 轮代码评审迭代）。
+本仓库是**求职作品集**项目：一份完整的 PRD（14 章、42 条 FR + 19 条 NFR 编号化）+ 可运行的实现工程（21 个增量，444 条用例，经 10 轮代码评审迭代）。
 
 ## 为什么做这个项目
 
@@ -35,20 +35,20 @@
 | 路径 | 内容 |
 | --- | --- |
 | `PRD-医保智能审核与处方前置Agent平台.md` | **主交付物**：14 章 PRD，含 42 条 FR / 19 条 NFR 编号化、9 张 Mermaid 图、8 张静态原型、评测集构造方案、待验证项清单 |
-| `medgate/` | 实现工程（Python 3.11+ / SQLAlchemy / FastAPI 待接入，详见下方「代码结构」） |
-| `开发进度.md` | 增量式开发日志：每个增量改了哪些文件、影响到哪些功能与效果、验收口径 |
+| `medgate/` | 实现工程（Python 3.11+ / SQLAlchemy / FastAPI 服务面已接入，详见下方「代码结构」） |
+| `开发进度.md` | 增量式开发日志：每个增量改了哪些文件、影响到哪些功能与效果、验收口径；含**42 条 FR 三态对照表** |
 | `讲解/项目全面讲解.md` | 项目理解手册：为什么做、怎么运转、涉及哪些技术、之后如何改进 |
 | `WORKFLOW.md` | 双 Agent 协作规程（实现方 / 评审方各自独立 worktree，合并后跑统一验证） |
-| `reviews/` | 评审方的产出：8 轮评审报告 + 对应评审任务书（只审代码，不改实现） |
+| `reviews/` | 评审方的产出：10 轮评审报告 + 对应评审任务书（只审代码，不改实现） |
 | `scripts/verify.ps1` / `verify.sh` | 合并验证门：建环境 → 装依赖 → ruff → pytest → 端到端冒烟 |
 | `scripts/smoke_catalog.py` | 断言式冒烟：导入 → 双闸门 → 编排 → 双岗签核 → 申诉回环，断言行为数字而非退出码 |
-| `scripts/migrate_s2.py` | 结构迁移脚本（报告缺表缺列、回填、歧义列 pending） |
+| `scripts/migrate_s2.py` | 结构迁移脚本（缺表缺列**由模型与库的实际 diff 推导**，不再手写列清单；回填、歧义列 pending） |
 | `.github/workflows/ci.yml` | CI：Python 3.11 / 3.12 跑 ruff + pytest + 冒烟 |
 | `.worktrees/` | 评审方的独立 worktree（已在 `.gitignore` 中，不入库） |
 
 ## 实现工程当前进度
 
-判定内核已跑通到「双岗签核 → 申诉回环 → 规则转换 → 评测影子」，共 14 个增量：
+判定内核已跑通到「双岗签核 → 申诉回环 → 规则台账接线 → 评测影子 → HTTP 服务面」，共 21 个增量：
 
 | 增量 | 内容 | 状态 |
 | --- | --- | --- |
@@ -67,8 +67,14 @@
 | 1.13 | 两库规则批次转换流水线 + 版本影响面 + 规则号注册表 | ✅ |
 | 1.14 | 四层对照评测集（合成分层构造）+ 离线评测 / 对抗测试 / 影子运行 | ✅ |
 | 1.15 | HTTP 服务面 + 启动自检 + Docker 编排（真实进程链路已实测） | ✅ |
+| 1.16 | 目录与编码尾账（编码库月度差异清单 / 协议期判定 / 价格项目新旧映射） | ✅ |
+| 1.17 | 用药侧尾账（疗程维度 / 适应症双向匹配 / 严重程度策略 / 院内约束层） | ✅ |
+| 1.18 | 人工侧尾账（双向提醒 / 案件回放 / 超时升级 / 证据包补厚 / 规则迭代看板） | ✅ |
+| 1.19 | LLM 要素抽取层（云端 MiniMax API + HB-8 注入防护 + DG-4 要素缺失清单） | ✅ |
+| 1.20 | 评测扩规模 + 外部标注通道 + 并发压测 | ✅ |
+| 1.21 | 第 10 轮评审 13 条阻断的落实：规则台账**接入判定**、接口**凭据**、就绪判定到**列级**、阻断件**入卷留痕** | ✅ |
 
-当前质量门：**ruff 通过 · pytest 343 passed · 端到端冒烟通过 · CI 绿 · 真实 HTTP 链路与 Docker 容器内链路均实测通过**。
+当前质量门：**ruff 通过 · pytest 444 passed · 端到端冒烟通过 · CI 绿 · 真实 HTTP 链路与 Docker 容器内链路均实测通过**。
 
 ### 代码结构
 
@@ -92,11 +98,11 @@ medgate/src/medgate/
 
 | 项 | 现状 |
 | --- | --- |
-| 服务鉴权 | 接口层已有 1.15，但**身份仍来自静态登记表**，无真实账户体系；生产前必须接权限模型（PRD 9.8） |
-| 大模型层 | 要素抽取 / 归类 / 依据说明的 LLM 调用尚未接入，当前全部由确定性规则产出 |
-| 评测集规模 | 合成分层构造已实现，但样本量远低于 PRD 目标的 1,200 条，且金标与判定实现同源，存在自我实现风险 |
-| 规则台账 | 规则号仍是代码内占位值，未接两库正式台账编号（注册表已就位，待替换） |
-| 权限模型 | 签核资格来自静态登记表，非真实账户体系；接入前不得用于生产签核 |
+| 服务鉴权 | 1.21 起接口身份为**凭据 → 账户 → 资格表 → 角色**（令牌只存 sha256，冒名 403）；但账户本身仍是手工登记，**未接院内统一认证**（OIDC / AD / LDAP），生产前必须接（PRD 9.8） |
+| 大模型层 | 抽取层已接入云端 MiniMax API（`LLM_MODE=api` + `MINIMAX_API_KEY`），默认 `off`；未配置凭据时链路与"没有大模型"完全一致 |
+| 评测集规模 | 合成分层构造已实现（76 条），远低于 PRD 目标的 1,200 条；金标与判定实现同源，存在自我实现风险 —— 外部标注通道已就绪但**无真实标注数据** |
+| 规则台账 | 1.21 起判定层**从生产规则集解析规则号**、台账 DSL 参与判定、发布 / 回滚有 CLI + API 入口；仍未接**两库真实批次**（台账里只有脱敏示例规则） |
+| 权限模型 | 同上：角色来自资格表，账户体系未接；复议已加「处理人 ≠ 原签核人」回避 |
 | 生产形态 | 院内私有化部署、高可用与备份（PRD 13.8）未落地 |
 
 ## 本地运行
@@ -151,25 +157,71 @@ $py = ".\.venv\Scripts\python.exe"
 # 医师对某条线索申诉 → 六层证据包 → 四类结论之一
 & $py -m medgate.cli appeal-submit --case CASE-2026-0001 --clue "fee_line:L1" --role "医保办审核员" --reason "该明细属合理用药" --action "撤销线索"
 & $py -m medgate.cli appeal-pack   --appeal 1
-& $py -m medgate.cli appeal-decide --appeal 1 --decision "撤销线索" --actor "李医保" --role "医保办审核员" --reason "临床必要性成立"
+# 复议处理人**不得是原签核人**（回避）：本件的签核人是「李医保」，
+# 复议要由另一个医保办「赵医保」作出
+& $py -m medgate.cli appeal-decide --appeal 1 --decision "撤销线索" --actor "赵医保" --role "医保办审核员" --reason "临床必要性成立"
 ```
 
 也可以只看单侧：`review-fee`（闸门一）、`review-prescriptions`（闸门二）、
 `query-catalog`（目录确定性查询）、`resolve-version`（版本键解析）。
 
-### 规则与评测
+### 规则台账：发布 / 回滚 / 看板 / 影子运行
+
+```powershell
+# 1) 灌入台账（批次 → 候选规则 → 规则号注册表）
+& $py -m medgate.cli import-rule-batches    --file medgate/seed/rule_batch_sample.csv
+& $py -m medgate.cli import-rule-candidates --file medgate/seed/rule_candidates_sample.csv
+& $py -m medgate.cli import-rule-codes       --file medgate/seed/rule_codes_sample.csv
+
+# 2) 看当日生效的生产规则集（已确认 + 已发布 + 在生效期内 + 落在灰度范围内）
+& $py -m medgate.cli rules-production
+
+# 3) 发布 / 回滚（**发布前必须三方确认**，release() 自己会校验）
+& $py -m medgate.cli rules-release --rule-code COST-LIMIT-LOCAL-001 --released-by "规则维护岗"
+& $py -m medgate.cli rules-rollback --release-id 1 --reason "误报率偏高"
+
+# 4) 看板与误报清单、影子运行、超时扫描、案件回放
+& $py -m medgate.cli rules-board
+& $py -m medgate.cli rule-false-positives
+& $py -m medgate.cli shadow-run --file medgate/seed/case_sample.json
+& $py -m medgate.cli shadow-summary
+& $py -m medgate.cli scan-overdue-signoffs
+& $py -m medgate.cli replay-case --case-id CASE-2026-0001
+```
+
+> **1.21 起判定层真的读台账**：发布上面那条「南昌 0.30 元/片」的属地增补规则后，
+> 同一件 0.42 元/片的二甲双胍明细会出「限价不符」，线索上的 `rule_code`
+> 是台账规则号 `COST-LIMIT-LOCAL-001`（而不是内置默认号），
+> 并带 `rule_namespace` / `rule_official_no`。
 
 ```powershell
 & $py -m medgate.cli --help          # 全部命令
 ```
 
-规则流水线的 S1/S2 走 CLI（`import-ddi-*` 之外的 `import-rule-*` 见 `--help`），
-S3~S8 与影响面、评测集、对抗测试、影子运行目前是库级 API：
+库级 API（评测集构造、对抗测试等）：
 
 ```python
 from medgate.rules import impact_analysis, import_rule_candidates, suspected_false_positives
 from medgate.evaluation import build_evaluation_set, run_adversarial_suite, run_offline_evaluation, run_shadow
 ```
+
+### HTTP 服务面：身份凭据（1.21 起）
+
+接口层不再是「报一个名字就算数」，而是 **凭据 → 账户 → 资格表 → 角色**：
+
+```powershell
+# 给账户签发一枚令牌（库里只存 sha256 哈希，明文只在这一刻输出）
+& $py -m medgate.cli register-credential --actor "李医保"
+
+# 调用时必须同时带 X-Token 与 X-Actor（两者必须一致，否则 403）
+curl -X POST http://127.0.0.1:8000/cases/CASE-2026-0001/sign `
+  -H "X-Actor: 李医保" -H "X-Token: <上一步输出的令牌>" `
+  -H "Content-Type: application/json" `
+  -d '{"gate":"cost","conclusion":"agree","reason":"费用侧已核"}'
+```
+
+试点演示可用种子里的演示令牌（`medgate/seed/api_credentials_sample.csv`，
+**示例凭据、非真实凭据**）；生产请逐个签发并轮换。
 
 ### 合并后统一验证（**verify 未通过 = 合并未完成**）
 

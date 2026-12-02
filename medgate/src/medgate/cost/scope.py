@@ -158,6 +158,27 @@ def evaluate_scope(
             reason="病例诊断要素缺失或无法解析到已登记要素，未判定（没有数据不等于不符合）",
         )
 
+    # 疑似表述：「疑似2型糖尿病」——要素**成不成立不确定**。
+    # CR-1「不确定取更不出结论的一侧」：判"不符"是出了结论，
+    # 判"命中"同样是。所以判**未判定**，把不确定性留给人工（R10-B9）。
+    #
+    # 否定表述（「无2型糖尿病」「排除2型糖尿病」）是**确定没有**这个病，
+    # 已在 case_elements 里被排除出 codes —— 于是走到下面的 hit/missed
+    # 判定，得到"未命中 → 支付范围不符"，那是**确定结论**，方向正确。
+    if case.uncertain:
+        return ScopeEvaluation(
+            state=SCOPE_UNKNOWN,
+            restriction_text=text,
+            required=tuple(el.code for el in required),
+            required_names=tuple(el.name for el in required),
+            case_elements=tuple(sorted(case.codes)),
+            reason=(
+                "病例诊断存在疑似/待排表述（要素 "
+                + "、".join(sorted(case.suspected_codes))
+                + "），其是否成立不确定，未判定（需人工确认）"
+            ),
+        )
+
     # 父子关系断裂 / 成环 → 祖先闭包不可信 → 未判定（R5-B6）
     broken = {g.get("code") for g in index.governance}
     required_codes = {el.code for el in required}

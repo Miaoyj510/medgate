@@ -24,6 +24,7 @@ from ..catalog.query import PURPOSE_CLASS, query_catalog
 from ..catalog.version import VersionKey, assert_resolved
 from ..codes import PRICE_ITEM_MISALIGNED, RULE_PRICE_ITEM
 from ..models import (
+    MAPPING_CONSUMABLE,
     MAPPING_DRUG,
     CodeMapping,
     CodeMappingLink,
@@ -186,7 +187,30 @@ def _price_item_alignment(session: Session, code: str, day: date) -> dict[str, A
     ]
     if not valid:
         return None
-    mapping = valid[-1]
+    if len(valid) > 1:
+        # 一对多：新旧项目映射不唯一。
+        # 此前 `mapping = valid[-1]` 静默取末条 —— 把"版本不确定"读成"版本确定"，
+        # 方向是**放行**（R10-B10）。
+        return {
+            "old_code": code,
+            "new_code": None,
+            "old_name": None,
+            "new_name": None,
+            "guide_batch": None,
+            "new_code_active": False,
+            "ambiguous": True,
+            "candidates": [
+                {
+                    "old_code": r.old_code,
+                    "new_code": r.new_code,
+                    "guide_batch": r.guide_batch,
+                    "source_ref": r.source_ref,
+                }
+                for r in valid
+            ],
+            "source_ref": None,
+        }
+    mapping = valid[0]
     new_entry, _systems = _lookup_code(session, mapping.new_code, PRICE_ITEM_SYSTEM, day)
     return {
         "old_code": mapping.old_code,
@@ -195,6 +219,8 @@ def _price_item_alignment(session: Session, code: str, day: date) -> dict[str, A
         "new_name": mapping.new_name,
         "guide_batch": mapping.guide_batch,
         "new_code_active": new_entry is not None,
+        "ambiguous": False,
+        "candidates": [],
         "source_ref": mapping.source_ref,
     }
 
@@ -293,6 +319,12 @@ def review_fee_lines(
                     backlog.append({"line_ref": line_ref, "local_code": local_code,
                                     "name": name, "reason": "主用映射不唯一",
                                     "hint": "为该院内码保留唯一主用映射，其余置为非主用"})
+                elif len(links) == 1:
+                    # 只有一条生效候选：主用标记留空不影响唯一性，仍可判定。
+                    # （"留空=未声明主用"要靠这一支才不会把单条映射打成未判定，
+                    #   否则所有没写「主用映射」列的映射表都会变成未判定。）
+                    mapped_code = links[0].code
+                    link_system = links[0].code_system
                 else:
                     undetermined = f"院内码 {local_code} 映射到多个医保编码且无主用标记，未唯一确定"
                     clues.append(CodingClue(
@@ -373,7 +405,29 @@ def review_fee_lines(
                 if entry is not None and entry.code_system == PRICE_ITEM_SYSTEM:
                     alignment = _price_item_alignment(session, mapped_code, day)
                     if alignment is not None:
-                        if not alignment["new_code_active"]:
+                        if alignment.get("ambiguous"):
+                            undetermined = undetermined or (
+                                f"价格项目 {alignment['old_code']} 在立项指南中对应 "
+                                f"{len(alignment.get('candidates') or [])} 个新项目，"
+                                "新旧项目映射不唯一，无法唯一确定版本"
+                            )
+                            clues.append(CodingClue(
+                                category=PRICE_ITEM_MISALIGNED,
+                                rule_code=RULE_PRICE_ITEM,
+                                quote=(f"旧项目 {alignment['old_code']} 对应 "
+                                       f"{len(alignment.get('candidates') or [])} 个新项目，"
+                                       "新旧项目映射不唯一"),
+                                source_ref="price_item_mapping（立项指南新旧项目映射）",
+                                version_triple=triple, confidence=0.8,
+                                undetermined_reason=undetermined,
+                                detail=alignment,
+                            ))
+                            backlog.append({
+                                "line_ref": line_ref, "local_code": local_code,
+                                "name": name, "reason": "价格项目新旧映射不唯一",
+                                "hint": "同一旧项目号只保留一条生效的新项目对应关系",
+                            })
+                        elif not alignment["new_code_active"]:
                             undetermined = undetermined or (
                                 f"价格项目 {alignment['old_code']} 已按立项指南"
                                 f"（批次 {alignment['guide_batch'] or '未标注'}）换版为 "
@@ -444,6 +498,7 @@ def review_fee_lines(
     )
 
 SERVICE_ITEM_TYPE = "service_item"
+CONSUMABLE_TYPE = "consumable"
 
 
 def review_service_items(
@@ -560,7 +615,29 @@ def review_service_items(
                             })
                         else:
                             alignment = mapping
-                            if not mapping["new_code_active"]:
+                            if mapping.get("ambiguous"):
+                                undetermined = undetermined or (
+                                    f"旧项目号 {mapping['old_code']} 在立项指南中对应 "
+                                    f"{len(mapping.get('candidates') or [])} 个新项目，"
+                                    "新旧项目映射不唯一，无法唯一确定版本"
+                                )
+                                clues.append(CodingClue(
+                                    category=PRICE_ITEM_MISALIGNED,
+                                    rule_code=RULE_PRICE_ITEM,
+                                    quote=(f"旧项目 {mapping['old_code']} 对应 "
+                                           f"{len(mapping.get('candidates') or [])} 个新项目，"
+                                           "新旧项目映射不唯一"),
+                                    source_ref="price_item_mapping（立项指南新旧项目映射）",
+                                    version_triple=triple, confidence=0.8,
+                                    undetermined_reason=undetermined,
+                                    detail=mapping,
+                                ))
+                                backlog.append({
+                                    "line_ref": line_ref, "local_code": local_code,
+                                    "name": name, "reason": "价格项目新旧映射不唯一",
+                                    "hint": "同一旧项目号只保留一条生效的新项目对应关系",
+                                })
+                            elif not mapping["new_code_active"]:
                                 undetermined = undetermined or (
                                     f"价格项目 {mapping['old_code']} 已按立项指南换版为 "
                                     f"{mapping['new_code']}，但新项目在编码库中尚无生效版本"
@@ -620,14 +697,36 @@ def review_lines(
     """
     for index, item in enumerate(lines, start=1):
         item.setdefault("line_ref", f"L{index}")
+
+    # 按明细类型分流（FR-CAT-03）：
+    #   · 药品     → M1 映射表
+    #   · 耗材     → M2 映射表（**不是**药品映射）
+    #   · 服务项目 → M4 服务项目映射
+    #
+    # 此前只把服务项目分流走，**耗材被当成药品行**送进 review_fee_lines
+    # （默认 MAPPING_DRUG）→ M2 链接查不到 → 误报"映射缺失"、
+    # mapped_code=None → 又落进 gate.py 的 drug_like=True 分支 →
+    # 出"目录不符"违规线索（R10-B11）。
+    #
+    # 耗材走**自己的**映射表：查不到就是查不到，
+    # 但不能因此被判成"药品不在目录"。
+    def _kind(item: dict[str, Any]) -> str:
+        return str(item.get("mapping_type") or "").strip().lower()
+
     drug_lines = [
         item for item in lines
-        if str(item.get("mapping_type") or "").strip().lower() != SERVICE_ITEM_TYPE
+        if _kind(item) not in (SERVICE_ITEM_TYPE, CONSUMABLE_TYPE)
     ]
-    service_lines = [item for item in lines if item not in drug_lines]
+    consumable_lines = [item for item in lines if _kind(item) == CONSUMABLE_TYPE]
+    service_lines = [item for item in lines if _kind(item) == SERVICE_ITEM_TYPE]
     drug = review_fee_lines(session, drug_lines, version_key, mapping_type=mapping_type)
+    consumable = review_fee_lines(
+        session, consumable_lines, version_key, mapping_type=MAPPING_CONSUMABLE)
     service = review_service_items(session, service_lines, version_key)
-    merged = {row.line_ref: row for row in list(drug.lines) + list(service.lines)}
+    merged = {
+        row.line_ref: row
+        for row in list(drug.lines) + list(consumable.lines) + list(service.lines)
+    }
     covered = sum(1 for row in merged.values() if row.covered)
     reasons: dict[str, int] = {}
     for row in merged.values():
@@ -644,5 +743,9 @@ def review_lines(
             "undetermined_lines": len(lines) - covered,
             "reasons": reasons,
         },
-        mapping_backlog=tuple(drug.mapping_backlog) + tuple(service.mapping_backlog),
+        mapping_backlog=(
+            tuple(drug.mapping_backlog)
+            + tuple(consumable.mapping_backlog)
+            + tuple(service.mapping_backlog)
+        ),
     )

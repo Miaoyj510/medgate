@@ -26,6 +26,8 @@ CATALOG_CANDIDATE = "目录待确认"
 CODE_INVALID = "编码不符"
 CODE_AMBIGUOUS = "编码体系歧义"
 INFO_MISSING = "信息缺失"
+# 别名：coding/review.py 用的历史名字，保持两处可用同一常量
+CATEGORY_INFO_MISSING = INFO_MISSING
 SCOPE_VIOLATION = "支付范围不符"   # 类别（线索用）；状态常量在 scope.py
 LIMIT_OVER = "限价不符"
 PROTOCOL_OUT = "协议期外"           # 协议期外的支付状态不可判定（FR-CAT-07）
@@ -55,6 +57,48 @@ RULE_INDICATION = "DRUG-IND-004"
 RULE_BOXED_WARNING = "DRUG-BOXED-006"
 RULE_HIGH_ALERT = "DRUG-HIGHALERT-008"
 RULE_HOSPITAL = "DRUG-HOSPITAL-009"
+
+# ================= 判定点 → 台账规则族（R10-B1）=================
+# 判定层此前只认上面这 14 个**内置默认号**，与规则台账里的候选规则号
+# （COST-LIMIT-001…）是两套互不相通的编号，交集只有 2 个。
+# 现在判定层按**规则族**去生产规则集解析正式规则号；族内多候选判歧义并排除。
+# 判定点 = 产生该类别线索的检查线，规则族 = RuleCandidate.rule_family。
+RULE_FAMILY_BY_CHECK: dict[str, str] = {
+    "catalog": "COST-CATALOG",
+    "code": "COST-CODE",
+    "info": "COST-INFO",
+    "scope": "COST-SCOPE",
+    "limit": "COST-LIMIT",
+    "protocol": "COST-PROTOCOL",
+    "price_item": "COST-PRICEITEM",
+    "contraindication": "DRUG-CONTRA",
+    "dose": "DRUG-DOSE",
+    "interaction": "DRUG-DDI",
+    "indication": "DRUG-IND",
+    "boxed_warning": "DRUG-BOXED",
+    "high_alert": "DRUG-HIGHALERT",
+    "hospital": "DRUG-HOSPITAL",
+}
+
+# 线索类别 → 判定点。判定层据此去台账解析规则号（R10-B1）。
+RULE_CHECK_BY_CATEGORY: dict[str, str] = {
+    CATALOG_NOT_FOUND: "catalog",
+    CATALOG_CANDIDATE: "catalog",
+    CODE_INVALID: "code",
+    CODE_AMBIGUOUS: "code",
+    INFO_MISSING: "info",
+    SCOPE_VIOLATION: "scope",
+    LIMIT_OVER: "limit",
+    PROTOCOL_OUT: "protocol",
+    PRICE_ITEM_MISALIGNED: "price_item",
+    DRUG_CONTRAINDICATION: "contraindication",
+    DRUG_INTERACTION: "interaction",
+    DRUG_DOSE: "dose",
+    DRUG_INDICATION: "indication",
+    DRUG_BOXED_WARNING: "boxed_warning",
+    DRUG_HIGH_ALERT: "high_alert",
+    DRUG_HOSPITAL_CONSTRAINT: "hospital",
+}
 
 # ================= 治理待办类别（不是线索，只进 governance_backlog）=====
 # R5-Q1：「说明书缺失」是机构的数据缺口，不是处方本身有问题。

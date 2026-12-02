@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..catalog.importer import ImportReport, RowIssue, read_rows
+from ..catalog.importer import ImportReport, RowIssue, _parse_date, read_rows
 from ..models import RuleBatch, RuleCandidate
 from .pipeline import (
     classify_and_bind,
@@ -51,6 +51,7 @@ CANDIDATE_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "namespace": ("命名空间", "namespace"),
     "region_code": ("属地", "统筹区"),
     "priority": ("优先级", "priority"),
+    "effective_from": ("生效日期", "启用日期", "effective_from"),
     "converted_by": ("转换人", "converted_by"),
     "source_ref": ("来源", "数据来源", "出处"),
 }
@@ -181,6 +182,7 @@ def import_rule_candidates(path: str | Path, session: Session) -> ImportReport:
             "namespace": row.get("namespace") or None,
             "region_code": row.get("region_code") or None,
             "priority": priority,
+            "effective_from": _parse_date(row.get("effective_from") or ""),
             "converted_by": row.get("converted_by") or None,
             "source_ref": row.get("source_ref") or None,
         }

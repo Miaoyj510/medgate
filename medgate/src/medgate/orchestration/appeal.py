@@ -71,6 +71,20 @@ from ..models import (
     SignoffRecord,
 )
 
+def _actor_roles(session: Session, actor: str) -> list[str]:
+    """处理人在签核资格表里登记的角色（与 signoff._actor_roles 同源）。
+
+    这里本地实现一份是为了避免 `orchestration` 包内的循环导入：
+    `signoff` 会在运行时用到 `appeal` 的能力。
+    """
+    from ..models import SignerRegistry
+
+    rows = session.scalars(
+        select(SignerRegistry).where(SignerRegistry.actor == actor)
+    ).all()
+    return [row.role for row in rows]
+
+
 # 结论 → 案件状态
 DECISION_STATUS = {
     APPEAL_UPHELD: CASE_G2_UPHELD,
@@ -468,6 +482,34 @@ def decide_appeal(
     if expected_role and decided_role != expected_role:
         return {"ok": False,
                 "reason": f"该线索须由「{expected_role}」复议，本次角色为「{decided_role}」",
+                "hard_block": "HB-9"}
+
+    # 复议人资格（R10-B7③）：角色必须是**处理人在资格表里的真实角色**。
+    # 此前接口把申诉单自身的 required_role 传进来，校验恒真 ——
+    # 任何在册账户都能终审（规则维护岗对费用线索判"撤销线索"曾返回 200）。
+    actor_roles = _actor_roles(session, decided_by)
+    if decided_role not in actor_roles:
+        return {"ok": False,
+                "reason": (f"处理人「{decided_by}」未登记「{decided_role}」资格，"
+                           "不得复议该申诉"),
+                "hard_block": "HB-9"}
+    if expected_role and expected_role not in actor_roles:
+        return {"ok": False,
+                "reason": (f"该线索须由「{expected_role}」复议，"
+                           f"处理人「{decided_by}」登记的角色为 "
+                           f"{'、'.join(actor_roles) or '（无）'}"),
+                "hard_block": "HB-9"}
+
+    # 回避：处理人不得是本案原签核人（自己签的案子自己复议 = 形同没复议）
+    original_signers = {
+        row.actor for row in session.scalars(
+            select(SignoffRecord).where(SignoffRecord.case_id == appeal.case_id)
+        ).all()
+    }
+    if decided_by in original_signers:
+        return {"ok": False,
+                "reason": (f"处理人「{decided_by}」是本案原签核人，"
+                           "须回避，由他人复议"),
                 "hard_block": "HB-9"}
 
     pack = session.scalars(

@@ -231,19 +231,28 @@ def _fingerprint(layer: str, scenario: str, case: dict[str, Any],
     payload = {
         "layer": layer,
         "scenario": scenario,
+        # 计价单位必须进指纹（R10-S2）："计价单位不可比"正是 L3 的核心场景，
+        # 此前指纹不计 unit，单位变体被判完全重复而静默丢弃。
         "lines": sorted(
             (str(line.get("name") or ""), str(line.get("spec") or ""),
-             str(line.get("price") or ""), str(line.get("local_code") or ""))
+             str(line.get("price") or ""), str(line.get("local_code") or ""),
+             str(line.get("unit") or ""))
             for line in (case.get("lines") or [])
         ),
         "prescriptions": sorted(
             (str(rx.get("name") or ""), str(rx.get("spec") or ""),
              str(rx.get("dose") or ""), str(rx.get("frequency") or ""),
-             str(rx.get("duration_days") or ""))
+             str(rx.get("duration_days") or ""), str(rx.get("dose_unit") or ""))
             for rx in (case.get("prescriptions") or [])
         ),
         "diagnoses": sorted(str(d.get("name") or "") for d in (case.get("diagnoses") or [])),
         "expect": sorted(expectation.get("expect_clue_categories") or ()),
+        # 期望布尔也要进指纹：只报线索类别不同的两条样本，
+        # "应当未判定"与"应当阻断"的差别此前被当成同一条。
+        "expect_flags": (
+            bool(expectation.get("expect_undetermined")),
+            bool(expectation.get("expect_blocked")),
+        ),
     }
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]

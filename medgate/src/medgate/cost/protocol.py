@@ -73,6 +73,15 @@ def evaluate_protocol_status(
             reason="协议期起止均未登记，支付状态不可判定",
             determined=False,
         )
+    if end is None and (protocol.scope_text or "").strip():
+        # 兜底：有协议期文本却**没有截止日** → 不得读成"永远在协议期内"。
+        # 「有起始无截止」= 协议期不可判定（不给拒付结论）。
+        return ProtocolEvaluation(
+            state=PROTOCOL_NONE,
+            protocol_start=start, protocol_end=end, scope_text=protocol.scope_text,
+            reason="协议期截止日缺失，支付状态不可判定（不给拒付结论）",
+            determined=False,
+        )
     if start is not None and day < start:
         return ProtocolEvaluation(
             state=PROTOCOL_NOT_STARTED,

@@ -51,7 +51,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..catalog.query import resolve_alias
-from ..catalog.version import VersionKey, assert_resolved
+from ..catalog.version import VersionKey, assert_resolved, canonical_region_codes
 from ..common.time import valid_at
 from ..codes import (
     DRUG_BOXED_WARNING,
@@ -79,6 +79,7 @@ from ..codes import (
     SUBJECT_PRESCRIPTION,
 )
 from ..elements import ElementIndex, case_elements, load_index, match_elements, split_terms
+from ..rules.resolver import bind_clues
 from ..models import DrugLabel
 from .ddi import evaluate_ddi
 from .policy import (
@@ -140,6 +141,8 @@ class DrugReviewResult:
     coverage: dict[str, Any] = field(default_factory=dict)
     governance_backlog: tuple[dict[str, Any], ...] = ()
     ddi: dict[str, Any] = field(default_factory=dict)
+    # 台账接线摘要（R10-B1）
+    rule_binding: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -148,6 +151,7 @@ class DrugReviewResult:
             "coverage": self.coverage,
             "governance_backlog": list(self.governance_backlog),
             "ddi": self.ddi,
+            "rule_binding": dict(self.rule_binding),
         }
 
 
@@ -796,6 +800,7 @@ def review_prescriptions(
     *,
     allergies: list[str] | None = None,
     diagnoses: list[dict[str, Any]] | None = None,
+    department: str | None = None,
 ) -> DrugReviewResult:
     """对一批处方执行用药侧核查（闸门二），含两两相互作用（1.9）。"""
     assert_resolved(version_key)
@@ -890,6 +895,16 @@ def review_prescriptions(
             if group in group_prescriptions:
                 group_prescriptions[group] += 1
 
+    # --- 台账接线（R10-B1）：用药侧线索的规则号也从生产规则集解析 ---
+    # 用药侧规则的条件形式化目前仍停留在"样例自检"层（label.* / ddi.pair
+    # 需要说明书检索结果才能构造事实），这里只接线规则号与命名空间。
+    rule_binding = bind_clues(
+        session, all_clues,
+        day=day,
+        regions=canonical_region_codes(version_key),
+        department=department,
+    )
+
     total = len(prescriptions)
     coverage = {
         "total_prescriptions": total,
@@ -917,4 +932,5 @@ def review_prescriptions(
         coverage=coverage,
         governance_backlog=tuple(governance),
         ddi=ddi,
+        rule_binding=rule_binding.to_dict(),
     )

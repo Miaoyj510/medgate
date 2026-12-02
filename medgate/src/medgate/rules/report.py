@@ -20,6 +20,9 @@ from sqlalchemy.orm import Session
 
 from ..models import RuleHit, SignoffRecord
 
+# 归不到规则号的记录单列一行（R10-S7），不与真实规则号混在一起
+UNATTRIBUTED = "未归号"
+
 
 def record_hits(
     session: Session,
@@ -236,13 +239,22 @@ def rule_iteration_board(session: Session) -> dict[str, Any]:
         if hit.shadow:
             row["shadow_hits"] += 1
     for outcome in outcomes:
-        row = _row(outcome.rule_code or "")
+        row = _row(outcome.rule_code or UNATTRIBUTED)
         if outcome.outcome == "reject":
             row["rejected"] += 1
         else:
             row["agreed"] += 1
+    # 申诉归集按**规则号**（R10-S7）：此前取 clue_id 的最后一段 —— 那是**主体号**
+    # （如 "L1"），申诉记到幻影行上，真实规则行 appeals 恒为 0。
+    # 现在用「案件 + 主体号」回查人工处置记录里的规则号；查不到的单列"未归号"。
+    rule_by_subject = {
+        (outcome.case_id, outcome.subject_ref): outcome.rule_code
+        for outcome in outcomes
+        if outcome.rule_code
+    }
     for appeal in appeals:
-        code = appeal.clue_id.split(":")[-1] if appeal.clue_id else ""
+        subject_ref = appeal.clue_id.split(":")[-1] if appeal.clue_id else ""
+        code = rule_by_subject.get((appeal.case_id, subject_ref)) or UNATTRIBUTED
         row = _row(code)
         row["appeals"] += 1
         if appeal.decision == "撤销线索":

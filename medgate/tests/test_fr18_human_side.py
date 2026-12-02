@@ -41,6 +41,8 @@ SEED_DIR = Path(__file__).resolve().parent.parent / "seed"
 CASE = SEED_DIR / "case_sample.json"
 COST_ACTOR = "李医保"
 DRUG_ACTOR = "张药师"
+# 复议人（R10-B7③）：处理人不得是原签核人 → 需要第二个医保办
+REVIEW_ACTOR = "赵医保"
 
 
 @pytest.fixture()
@@ -74,6 +76,7 @@ def session(monkeypatch):
             import_ddi_scope(SEED_DIR / "ddi_scope_sample.csv", s)
             register_signer(s, COST_ACTOR, ROLE_COST_REVIEWER)
             register_signer(s, DRUG_ACTOR, ROLE_CLINICAL_PHARMACIST)
+            register_signer(s, REVIEW_ACTOR, ROLE_COST_REVIEWER)
             s.commit()
             yield s
     finally:
@@ -224,7 +227,7 @@ def test_withdrawn_clue_is_removed_from_active_clues(session):
     assert pack["ok"] is True, pack.get("missing_layers")
     decided = decide_appeal(
         session, submitted["appeal_id"], decision="撤销线索",
-        decided_by=COST_ACTOR, decided_role=ROLE_COST_REVIEWER, reason="临床必要性成立")
+        decided_by=REVIEW_ACTOR, decided_role=ROLE_COST_REVIEWER, reason="临床必要性成立")
     assert decided["ok"] is True
     again = run_case(_case(), session=session)
     refs = [f"{c['subject_type']}:{c['subject_ref']}" for c in again.clues]
@@ -248,7 +251,7 @@ def test_rule_iteration_board_joins_appeals(session):
         expected_action="撤销线索")
     build_evidence_pack(session, submitted["appeal_id"])
     decide_appeal(session, submitted["appeal_id"], decision="撤销线索",
-                  decided_by=COST_ACTOR, decided_role=ROLE_COST_REVIEWER,
+                  decided_by=REVIEW_ACTOR, decided_role=ROLE_COST_REVIEWER,
                   reason="临床必要性成立")
     session.flush()
     board = rule_iteration_board(session)

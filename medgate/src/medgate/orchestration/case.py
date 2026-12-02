@@ -133,6 +133,7 @@ def _run_cost_gate(case: dict[str, Any], version_key: VersionKey) -> dict[str, A
                 case.get("lines") or [],
                 version_key,
                 diagnoses=case.get("diagnoses") or [],
+                department=case.get("department"),
             )
             return result.to_dict()
     except Exception as exc:  # noqa: BLE001
@@ -161,6 +162,7 @@ def _run_drug_gate(case: dict[str, Any], version_key: VersionKey) -> dict[str, A
                 version_key,
                 allergies=case.get("allergies"),
                 diagnoses=case.get("diagnoses") or [],
+                department=case.get("department"),
             )
             return result.to_dict()
     except Exception as exc:  # noqa: BLE001
@@ -259,6 +261,11 @@ def _detect_data_conflicts(cost: dict[str, Any], drug: dict[str, Any]) -> list[d
     conflicts: list[dict[str, Any]] = []
     cost_by_generic: dict[str, list[dict[str, Any]]] = {}
     for line in cost.get("lines") or []:
+        # 非药品行（服务项目 / 耗材 / 诊断类编码）**不参与**对侧比对：
+        # 服务项目本来就没有对应的药品处方，拿它去比"处方里有没有这个药"
+        # 必然报"收了没开"——这是彻底的误报（R10-B4）。
+        if not line.get("drug_like", True):
+            continue
         key = line.get("generic_name") or line.get("name") or ""
         cost_by_generic.setdefault(key, []).append(line)
 
@@ -445,6 +452,49 @@ def _is_sqlite() -> bool:
         return True
 
 
+def _blocked_coverage(
+    *,
+    lines: list[dict[str, Any]],
+    prescriptions: list[dict[str, Any]],
+    reason: str,
+) -> dict[str, Any]:
+    """阻断路径的覆盖率结构。
+
+    必须与正常路径**同形**：正常路径的 coverage 是
+    `{"cost": {...}, "drug": {...}, ...}`，下游（评测器的"未判定"判定、
+    界面展示）都按这个形状读。
+
+    此前阻断路径返回的是**平铺**结构（顶层直接有 undetermined_lines），
+    于是读子结构的代码在阻断路径上读不到 → 同一缺陷在阻断路径上原样存在
+    （R10-B3）。这里统一成嵌套结构，两条路径形状一致。
+    """
+    line_count = len(lines)
+    rx_count = len(prescriptions)
+    return {
+        "cost": {
+            "total_lines": line_count,
+            "covered_lines": 0,
+            "undetermined_lines": line_count,
+            "clued_lines": 0,
+            "clean_lines": 0,
+            "reasons": {reason: line_count} if line_count else {},
+        },
+        "drug": {
+            "total_prescriptions": rx_count,
+            "covered_prescriptions": 0,
+            "undetermined_prescriptions": rx_count,
+            "reasons": {reason: rx_count} if rx_count else {},
+        },
+        "total_lines": line_count,
+        "total_prescriptions": rx_count,
+        "covered_lines": 0,
+        "undetermined_lines": line_count,
+        "covered_prescriptions": 0,
+        "undetermined_prescriptions": rx_count,
+        "reason": reason,
+    }
+
+
 def run_case(
     case: dict[str, Any],
     *,
@@ -513,7 +563,11 @@ def run_case(
                 case_id=case_id, status=STATUS_BLOCKED,
                 version_key=version_key.to_dict(), hard_blocks=tuple(hard_blocks),
                 audit_ref=_audit_ref(case_id, version_key),
-                coverage={"reason": "医保目录未导入，费用侧与用药侧均未核"},
+                coverage=_blocked_coverage(
+                    lines=case.get("lines") or [],
+                    prescriptions=case.get("prescriptions") or [],
+                    reason="医保目录未导入，费用侧与用药侧均未核",
+                ),
                 intake=(intake_result.to_dict() if intake_result is not None else {}),
             )
         if parallel and not _is_sqlite():
@@ -537,14 +591,11 @@ def run_case(
             case_id=case_id, status=STATUS_BLOCKED,
             version_key=version_key.to_dict(), hard_blocks=tuple(hard_blocks),
             audit_ref=_audit_ref(case_id, version_key),
-            coverage={
-                "total_lines": len(case.get("lines") or []),
-                "total_prescriptions": len(case.get("prescriptions") or []),
-                "covered_lines": 0, "undetermined_lines": len(case.get("lines") or []),
-                "covered_prescriptions": 0,
-                "undetermined_prescriptions": len(case.get("prescriptions") or []),
-                "reason": "版本键无法唯一解析（HB-1），两闸门均未执行",
-            },
+            coverage=_blocked_coverage(
+                lines=case.get("lines") or [],
+                prescriptions=case.get("prescriptions") or [],
+                reason="版本键无法唯一解析（HB-1），两闸门均未执行",
+            ),
             intake=(intake_result.to_dict() if intake_result is not None else {}),
         )
 
@@ -567,14 +618,11 @@ def run_case(
                       f"「{version_key.catalog_version}」冲突，已阻断",
             "candidates": [declared, version_key.catalog_version or ""],
         })
-        coverage = {
-            "total_lines": len(case.get("lines") or []),
-            "total_prescriptions": len(case.get("prescriptions") or []),
-            "covered_lines": 0, "undetermined_lines": len(case.get("lines") or []),
-            "covered_prescriptions": 0,
-            "undetermined_prescriptions": len(case.get("prescriptions") or []),
-            "reason": "版本声明冲突（HB-1），两闸门均未执行",
-        }
+        coverage = _blocked_coverage(
+            lines=case.get("lines") or [],
+            prescriptions=case.get("prescriptions") or [],
+            reason="版本声明冲突（HB-1），两闸门均未执行",
+        )
         audit_ref = _audit_ref(case_id, version_key)
         return CaseResult(
             case_id=case_id, status=STATUS_BLOCKED,
@@ -664,6 +712,11 @@ def run_case(
         "data_gap_count": len(governance),
         # 要素缺失条数（DG-4）：受理页要显示"哪些要素没抽到、要补件"
         "extraction_missing": len(intake_result.missing_elements) if intake_result else 0,
+        # 台账接线摘要（R10-B1）：判定层用了哪条台账规则、哪些族还没发布
+        "rule_binding": {
+            "cost": cost.get("rule_binding") or {},
+            "drug": drug.get("rule_binding") or {},
+        },
     }
 
     if hard_blocks:
@@ -721,6 +774,7 @@ def _run_cost_gate_shared(session, case: dict[str, Any], version_key: VersionKey
         return run_cost_gate(
             session, case.get("lines") or [], version_key,
             diagnoses=case.get("diagnoses") or [],
+            department=case.get("department"),
         ).to_dict()
     except Exception as exc:  # noqa: BLE001
         total = len(case.get("lines") or [])
@@ -742,6 +796,7 @@ def _run_drug_gate_shared(session, case: dict[str, Any], version_key: VersionKey
             session, case.get("prescriptions") or [], version_key,
             allergies=case.get("allergies"),
             diagnoses=case.get("diagnoses") or [],
+            department=case.get("department"),
         ).to_dict()
     except Exception as exc:  # noqa: BLE001
         total = len(case.get("prescriptions") or [])

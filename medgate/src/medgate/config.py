@@ -27,16 +27,15 @@ class Settings(BaseSettings):
     # --- 服务 ---
     app_env: str = Field(default="dev", description="dev / staging / prod")
     log_level: str = Field(default="INFO")
-    api_port: int = Field(default=8080)
+    # 与 Dockerfile EXPOSE 8000 / serve.resolve_listen 的默认值一致（R10-S23①）：
+    # 此前这里是 8080，改 `API_PORT` 配置项不生效、改了环境变量才生效。
+    api_port: int = Field(default=8000)
 
     # --- 存储 ---
     database_url: str = Field(
         default=f"sqlite:///{PROJECT_DIR / 'data' / 'medgate.db'}",
         description="SQLAlchemy 连接串；开发可用 sqlite，生产为 postgresql+psycopg",
     )
-    redis_url: str = Field(default="", description="为空表示不启用队列与并发闸门")
-    embedding_dim: int = Field(default=512)
-
     # --- 数据 ---
     seed_dir: str = Field(default="seed", description="目录 / 编码 / 规则种子目录")
 
@@ -103,7 +102,6 @@ class Settings(BaseSettings):
             "app_env": self.app_env,
             "log_level": self.log_level,
             "database": self.database_url.split("://", 1)[0],
-            "redis": "enabled" if self.redis_url else "disabled",
             "llm_mode": self.llm_mode,
             "llm_enabled": self.llm_enabled,
             "model": self.minimax_model if self.llm_enabled else "stub",

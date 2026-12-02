@@ -102,7 +102,8 @@ def parse_region(region: str) -> tuple[str, str]:
     return text, text
 
 
-def _to_date(value: date | str) -> date:
+def parse_service_date(value: date | str) -> date:
+    """解析就诊日期（对外公开，供接口层做 422 校验）。"""
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
@@ -115,6 +116,10 @@ def _to_date(value: date | str) -> date:
         except ValueError:
             continue
     raise ValueError(f"就诊日期无法解析：{value!r}")
+
+
+# 兼容旧名（内部沿用 _to_date）
+_to_date = parse_service_date
 
 
 def _region_priority(region_code: str, province: str, city: str) -> int:

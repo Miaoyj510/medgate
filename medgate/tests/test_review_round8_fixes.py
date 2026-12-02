@@ -25,6 +25,7 @@ from medgate.codes import (
     OUTPUT_DISCLAIMER,
     ROLE_CLINICAL_PHARMACIST,
     ROLE_COST_REVIEWER,
+    ROLE_RULE_MAINTAINER,
     SIGNOFF_AGREE,
 )
 from medgate.coding.importer import import_code_links
@@ -72,6 +73,8 @@ CASE = SEED_DIR / "case_sample.json"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COST_ACTOR = "李医保"
 DRUG_ACTOR = "张药师"
+# 规则维护岗（R10-B7④：免除声明人须是对侧岗位或规则维护岗，且**在资格表登记**）
+MAINTAINER_ACTOR = "王维护"
 
 
 @pytest.fixture()
@@ -98,6 +101,7 @@ def session(monkeypatch):
             import_rule_candidates(SEED_DIR / "rule_candidates_sample.csv", s)
             register_signer(s, COST_ACTOR, ROLE_COST_REVIEWER)
             register_signer(s, DRUG_ACTOR, ROLE_CLINICAL_PHARMACIST)
+            register_signer(s, MAINTAINER_ACTOR, ROLE_RULE_MAINTAINER)
             s.commit()
             yield s
     finally:
@@ -427,8 +431,8 @@ def test_q1_waive_empty_side_is_allowed_and_recorded(session):
          conclusion=SIGNOFF_AGREE, reason="费用侧已核")
     session.flush()
     assert can_archive(session, case_id)["allowed"] is False   # 仍缺用药岗
-    waived = waive_gate(session, case_id, gate="drug", actor="规则维护岗",
-                        role=ROLE_CLINICAL_PHARMACIST, reason="本件无用药条目，无判定项")
+    waived = waive_gate(session, case_id, gate="drug", actor=MAINTAINER_ACTOR,
+                        role=ROLE_RULE_MAINTAINER, reason="本件无用药条目，无判定项")
     assert waived["ok"] is True, waived
     from medgate.orchestration.signoff import audit_trail
     trail = [e["event"] for e in audit_trail(session, case_id)]
@@ -445,8 +449,8 @@ def test_q1_waive_empty_side_is_allowed_and_recorded(session):
 
 def test_q1_waive_refused_when_that_side_has_clues(session):
     case_id = _signed_both(session)
-    result = waive_gate(session, case_id, gate="cost", actor="规则维护岗",
-                        role=ROLE_COST_REVIEWER, reason="想偷懒")
+    result = waive_gate(session, case_id, gate="cost", actor=MAINTAINER_ACTOR,
+                        role=ROLE_RULE_MAINTAINER, reason="想偷懒")
     assert result["ok"] is False
     assert "不是无判定项" in result["reason"]
 
@@ -459,11 +463,11 @@ def test_q1_waive_refused_for_failed_gate(session):
     case_id = open_case(session, result, raw_case=case)["case_id"]
     session.flush()
     assert result.degradation_flags
-    waived = waive_gate(session, case_id, gate="cost", actor="规则维护岗",
-                        role=ROLE_COST_REVIEWER, reason="没内容")
+    waived = waive_gate(session, case_id, gate="cost", actor=MAINTAINER_ACTOR,
+                        role=ROLE_RULE_MAINTAINER, reason="没内容")
     assert waived["ok"] is False
     assert waived.get("hard_block") == "DG"
-    ack = acknowledge_degradation(session, case_id, actor="规则维护岗", reason="已人工补核")
+    ack = acknowledge_degradation(session, case_id, actor=MAINTAINER_ACTOR, reason="已人工补核")
     assert ack["ok"] is True
 
 

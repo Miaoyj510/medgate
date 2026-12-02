@@ -40,3 +40,7 @@ Thumbs.db
 
 # 本地提交信息临时文件
 .git_commit_msg.txt
+# 本地排查用的临时文件（不入库）
+/_*.txt
+/_*.md
+/_*.out

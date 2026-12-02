@@ -29,6 +29,7 @@ from medgate.drugs import (
     import_ddi_scope,
     import_drug_labels,
 )
+from medgate.auth import register_credential
 from medgate.orchestration.signoff import register_signer
 from medgate.rules import import_rule_batches, import_rule_codes, import_rule_candidates
 
@@ -36,6 +37,28 @@ SEED_DIR = Path(__file__).resolve().parent.parent / "seed"
 CASE = SEED_DIR / "case_sample.json"
 COST_ACTOR = "李医保"
 DRUG_ACTOR = "张药师"
+# 复议人（R10-B7③）：处理人不得是原签核人 → 需要第二个医保办
+REVIEW_ACTOR = "赵医保"
+# 未登记资格但有凭据的账户（用来验证"有凭据 ≠ 有资格"）
+OUTSIDER_ACTOR = "王临时"
+
+# 接口凭据（R10-B7①）：身份必须有凭据，不再只凭 X-Actor 明文头
+COST_TOKEN = "test-token-li-yibao"
+DRUG_TOKEN = "test-token-zhang-yaoshi"
+REVIEW_TOKEN = "test-token-zhao-yibao"
+OUTSIDER_TOKEN = "test-token-wang-linshi"
+
+_TOKENS = {
+    COST_ACTOR: COST_TOKEN,
+    DRUG_ACTOR: DRUG_TOKEN,
+    REVIEW_ACTOR: REVIEW_TOKEN,
+    OUTSIDER_ACTOR: OUTSIDER_TOKEN,
+}
+
+
+def _hdr(actor: str) -> dict[str, str]:
+    """带凭据的请求头。"""
+    return {"X-Actor": quote(actor), "X-Token": _TOKENS.get(actor, "test-token-unknown")}
 
 
 @pytest.fixture()
@@ -62,6 +85,11 @@ def client(monkeypatch):
         import_rule_codes(SEED_DIR / "rule_codes_sample.csv", s)
         register_signer(s, COST_ACTOR, ROLE_COST_REVIEWER)
         register_signer(s, DRUG_ACTOR, ROLE_CLINICAL_PHARMACIST)
+        register_signer(s, REVIEW_ACTOR, ROLE_COST_REVIEWER)
+        register_credential(s, COST_ACTOR, COST_TOKEN, label="测试凭据")
+        register_credential(s, DRUG_ACTOR, DRUG_TOKEN, label="测试凭据")
+        register_credential(s, REVIEW_ACTOR, REVIEW_TOKEN, label="测试凭据")
+        register_credential(s, OUTSIDER_ACTOR, OUTSIDER_TOKEN, label="测试凭据（无资格）")
         s.commit()
     with TestClient(create_app()) as test_client:   # 上下文管理器才会跑 startup 自检
         yield test_client
@@ -232,7 +260,7 @@ def test_sign_rejects_unregistered_actor(client):
     case_id, _ = _post_case(client)
     response = client.post(f"/cases/{case_id}/sign",
                            json={"gate": "cost", "conclusion": "agree", "reason": "已核"},
-                           headers={"X-Actor": quote("王临时")})
+                           headers=_hdr(OUTSIDER_ACTOR))
     assert response.status_code == 403
 
 
@@ -242,7 +270,7 @@ def test_sign_cannot_self_declare_role(client):
     response = client.post(f"/cases/{case_id}/sign",
                            json={"gate": "cost", "role": "临床药师",
                                  "conclusion": "agree", "reason": "我自称药师"},
-                           headers={"X-Actor": quote(COST_ACTOR)})
+                           headers=_hdr(COST_ACTOR))
     assert response.status_code == 422
 
 
@@ -250,7 +278,7 @@ def test_pharmacist_cannot_sign_cost_gate(client):
     case_id, _ = _post_case(client)
     response = client.post(f"/cases/{case_id}/sign",
                            json={"gate": "cost", "conclusion": "agree", "reason": "已核"},
-                           headers={"X-Actor": quote(DRUG_ACTOR)})
+                           headers=_hdr(DRUG_ACTOR))
     assert response.status_code == 403
 
 
@@ -258,7 +286,7 @@ def test_sign_requires_reason(client):
     case_id, _ = _post_case(client)
     response = client.post(f"/cases/{case_id}/sign",
                            json={"gate": "cost", "conclusion": "agree", "reason": ""},
-                           headers={"X-Actor": quote(COST_ACTOR)})
+                           headers=_hdr(COST_ACTOR))
     assert response.status_code == 422           # HB-11 六要素
 
 
@@ -267,18 +295,18 @@ def test_archive_is_blocked_until_cross_resolved(client):
     for actor, gate in ((COST_ACTOR, "cost"), (DRUG_ACTOR, "drug")):
         response = client.post(f"/cases/{case_id}/sign",
                                json={"gate": gate, "conclusion": "agree", "reason": "已核"},
-                               headers={"X-Actor": quote(actor)})
+                               headers=_hdr(actor))
         assert response.status_code == 200, response.text
     blocked = client.post(f"/cases/{case_id}/archive", json={"reason": "结案"},
-                          headers={"X-Actor": quote(COST_ACTOR)})
+                          headers=_hdr(COST_ACTOR))
     assert blocked.status_code == 409
     assert "跨闸门冲突" in json.dumps(blocked.json(), ensure_ascii=False)
     for actor in (COST_ACTOR, DRUG_ACTOR):
         client.post(f"/cases/{case_id}/sign",
                     json={"gate": "cross", "conclusion": "agree", "reason": "共同裁决"},
-                    headers={"X-Actor": quote(actor)})
+                    headers=_hdr(actor))
     done = client.post(f"/cases/{case_id}/archive", json={"reason": "结案"},
-                       headers={"X-Actor": quote(COST_ACTOR)})
+                       headers=_hdr(COST_ACTOR))
     assert done.status_code == 200
     assert done.json()["status"] == "ARCHIVED"
 
@@ -289,11 +317,11 @@ def test_archived_case_cannot_be_reopened(client):
                         (COST_ACTOR, "cross"), (DRUG_ACTOR, "cross")):
         client.post(f"/cases/{case_id}/sign",
                     json={"gate": gate, "conclusion": "agree", "reason": "已核"},
-                    headers={"X-Actor": quote(actor)})
+                    headers=_hdr(actor))
     client.post(f"/cases/{case_id}/archive", json={"reason": "结案"},
-                headers={"X-Actor": quote(COST_ACTOR)})
+                headers=_hdr(COST_ACTOR))
     response = client.post(f"/cases/{case_id}/reopen", json={"reason": "想改结论"},
-                           headers={"X-Actor": quote(COST_ACTOR)})
+                           headers=_hdr(COST_ACTOR))
     assert response.status_code == 409
 
 
@@ -305,22 +333,22 @@ def test_appeal_flow_over_http(client):
     for actor, gate in ((COST_ACTOR, "cost"), (DRUG_ACTOR, "drug")):
         signed = client.post(f"/cases/{case_id}/sign",
                              json={"gate": gate, "conclusion": "agree", "reason": "已核"},
-                             headers={"X-Actor": quote(actor)})
+                             headers=_hdr(actor))
         assert signed.status_code == 200, signed.text
     clue_id = next(f"fee_line:{c['subject_ref']}" for c in body["clues"]
                    if c["subject_type"] == "fee_line")
     created = client.post(f"/cases/{case_id}/appeals",
                           json={"clue_id": clue_id, "reason": "合理用药",
                                 "expected_action": "撤销线索"},
-                          headers={"X-Actor": quote(COST_ACTOR)})
+                          headers=_hdr(COST_ACTOR))
     assert created.status_code == 201, created.text
     appeal_id = created.json()["appeal_id"]
-    pack = client.post(f"/appeals/{appeal_id}/evidence-pack")
+    pack = client.post(f"/appeals/{appeal_id}/evidence-pack", headers=_hdr(COST_ACTOR))
     assert pack.status_code == 200, pack.text
     assert pack.json()["layers"]
     decided = client.post(f"/appeals/{appeal_id}/decision",
                           json={"decision": "撤销线索", "reason": "临床必要性成立"},
-                          headers={"X-Actor": quote(COST_ACTOR)})
+                          headers=_hdr(REVIEW_ACTOR))
     assert decided.status_code == 200, decided.text
     status = client.get(f"/appeals/{appeal_id}").json()
     assert status["status"] == "decided"
@@ -332,7 +360,7 @@ def test_appeal_rejects_foreign_clue(client):
     response = client.post(f"/cases/{case_id}/appeals",
                            json={"clue_id": "fee_line:L999", "reason": "理由",
                                  "expected_action": "撤销线索"},
-                           headers={"X-Actor": quote(COST_ACTOR)})
+                           headers=_hdr(COST_ACTOR))
     assert response.status_code == 409
     assert "不在此案件内" in json.dumps(response.json(), ensure_ascii=False)
 

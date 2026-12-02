@@ -87,15 +87,34 @@ def _diagnosis_to_dict(diagnosis: dict[str, Any]) -> dict[str, Any]:
 
 def _merge(existing: list[dict[str, Any]], extracted: list[dict[str, Any]],
            key: str) -> list[dict[str, Any]]:
-    """已有结构化数据优先，抽取结果只补空缺。"""
+    """已有结构化数据优先，抽取结果只补空缺。
+
+    **同名多行时不得按第一条合并**（R10-S12）：HIS 里有
+    「阿莫西林胶囊 0.25g」「阿莫西林胶囊 0.5g」两行时，
+    模型抽到的剂量会挂到**第一行**上，另一行仍空 —— 挂错行比不挂更危险。
+    现在合并键带上规格与剂量单位；仍然无法唯一定位时**不合并**，
+    交给下游按"要素缺失"处理（不猜）。
+    """
     merged = [dict(item) for item in existing]
     for item in extracted:
         name = str(item.get(key) or "").strip()
         if not name:
             continue
-        hit = next(
-            (m for m in merged if str(m.get(key) or "").strip() == name), None
-        )
+        candidates = [
+            m for m in merged if str(m.get(key) or "").strip() == name
+        ]
+        if len(candidates) > 1:
+            # 同名多行：规格 + 剂量单位都一致才算同一行
+            narrowed = [
+                m for m in candidates
+                if str(m.get("spec") or "").strip() == str(item.get("spec") or "").strip()
+                and str(m.get("dose_unit") or "").strip()
+                == str(item.get("dose_unit") or "").strip()
+            ]
+            if len(narrowed) != 1:
+                continue      # 无法唯一定位 → 不合并（不猜）
+            candidates = narrowed
+        hit = candidates[0] if candidates else None
         if hit is None:
             merged.append(item)
             continue

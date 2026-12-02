@@ -133,14 +133,58 @@ def element_terms(element: ScopeElement) -> list[str]:
     return [element.name] + split_terms(element.aliases)
 
 
-def match_elements(text: str | None, elements: list[ScopeElement]) -> list[ScopeElement]:
-    """在文本里按"最长匹配 + 占用"找要素。
+# 病例诊断里的**否定**与**疑似**标记（R10-B9）
+#
+# 「无2型糖尿病」「排除2型糖尿病」「患者否认糖尿病史」「2型糖尿病?」
+# 「疑似2型糖尿病」「2型糖尿病待排」——这些诊断表达的是
+# "**没有**这个病"或"**不确定**有没有这个病"，
+# 不是"有这个病"。
+#
+# 此前 match_elements 是纯子串查找，把它们一律当命中 →
+# 一条"排除X"的诊断会让限定支付范围与适应症判定**放行**。
+# 方向是放行，所以这是最坏的一类缺陷。
+#
+# 两类标记的处理**不同**，不能混：
+#   否定 → 要素**确定不存在** → 不计入命中（判"不符"是确定结论）
+#   疑似 → 要素**成不成立不确定** → 不计入命中，且标记为疑似，
+#           下游按 CR-1「不确定取更不出结论的一侧」判**未判定**，
+#           而不是"不符"
+#
+# **只作用于病例侧**。条款侧（"限用于 2 型糖尿病患者"）不做否定判断——
+# 条款里的"无"字（如"无特殊限制"）不是否定某个要素。
 
-    「限用于 2 型糖尿病患者」+ 词典{2型糖尿病, 糖尿病}：
-    「2型糖尿病」先占位（更长），「糖尿病」与它重叠 → 不再并列计入，
-    避免宽标签污染窄标签（R4-B3①）。
+_NEGATION_MARKERS = ("无", "否认", "排除", "不伴", "未见", "除外", "非", "未")
+_SUSPICION_MARKERS = ("疑似", "可能", "待排", "待查", "考虑", "待定", "？", "?")
 
-    命中顺序确定：同长度时按要素编码升序（R4-B3③）。
+# 标记与要素之间的最大间隔（归一后已去空白，标记紧贴要素最常见）
+_MARKER_WINDOW = 4
+
+
+@dataclass(frozen=True)
+class ElementHit:
+    """一次要素命中及其**语气状态**。"""
+
+    element: ScopeElement
+    state: str = "confirmed"      # confirmed / negated / suspected
+
+
+def _marker_before(text: str, start: int) -> str:
+    """命中起点之前的窗口文本（用于找否定/疑似标记）。"""
+    return text[max(0, start - _MARKER_WINDOW):start]
+
+
+def _marker_after(text: str, end: int) -> str:
+    """命中终点之后的窗口文本（"2型糖尿病?" 这类后置标记）。"""
+    return text[end:end + _MARKER_WINDOW]
+
+
+def match_elements_detailed(
+    text: str | None, elements: list[ScopeElement]
+) -> list[ElementHit]:
+    """找要素，并标注每个命中的**语气状态**（确认 / 否定 / 疑似）。
+
+    命中规则与 `match_elements` 完全一致（最长匹配 + 占用），
+    额外做一件事：看命中位置**前后**有没有否定/疑似标记。
     """
     if not text:
         return []
@@ -157,19 +201,53 @@ def match_elements(text: str | None, elements: list[ScopeElement]) -> list[Scope
                 start = normalized.find(needle, start + 1)
     found.sort(key=lambda x: (-(x[1] - x[0]), x[2]))
     taken: list[tuple[int, int]] = []
-    picked: list[ScopeElement] = []
+    picked: list[ElementHit] = []
+    seen_codes: set[str] = set()
     for start, end, _code, element in found:
         if any(not (end <= s or start >= e) for s, e in taken):
             continue
         taken.append((start, end))
-        if element not in picked:
-            picked.append(element)
+        if element.code in seen_codes:
+            continue
+        seen_codes.add(element.code)
+        before = _marker_before(normalized, start)
+        after = _marker_after(normalized, end)
+        state = "confirmed"
+        if any(marker in before for marker in _SUSPICION_MARKERS):
+            state = "suspected"
+        elif any(marker in after for marker in _SUSPICION_MARKERS):
+            state = "suspected"
+        elif any(marker in before for marker in _NEGATION_MARKERS):
+            state = "negated"
+        picked.append(ElementHit(element=element, state=state))
     return picked
+
+
+def match_elements(text: str | None, elements: list[ScopeElement]) -> list[ScopeElement]:
+    """在文本里按"最长匹配 + 占用"找要素。
+
+    「限用于 2 型糖尿病患者」+ 词典{2型糖尿病, 糖尿病}：
+    「2型糖尿病」先占位（更长），「糖尿病」与它重叠 → 不再并列计入，
+    避免宽标签污染窄标签（R4-B3①）。
+
+    命中顺序确定：同长度时按要素编码升序（R4-B3③）。
+
+    **本函数是纯文本匹配**，不做否定/疑似判断——
+    它同时用于条款侧（"限用于 2 型糖尿病患者"），
+    那里出现"无"字不代表否定某个要素。
+    病例侧请用 `match_elements_detailed`（R10-B9）。
+    """
+    return [hit.element for hit in match_elements_detailed(text, elements)]
 
 
 @dataclass(frozen=True)
 class CaseElements:
-    """病例诊断要素的解析结果。"""
+    """病例诊断要素的解析结果。
+
+    `negated_codes` / `suspected_codes` 是 R10-B9 加的：
+    病例诊断里的否定与疑似表述**不算命中**，且两类语气不同——
+    否定是"确定没有"，疑似是"不确定有没有"。
+    """
 
     codes: frozenset[str] = frozenset()          # 祖先展开后的集合（用于命中判定）
     direct_codes: frozenset[str] = frozenset()   # 直接命中的要素（用于粒度判定）
@@ -177,6 +255,13 @@ class CaseElements:
     resolvable: bool = False
     ambiguous: bool = False
     governance: tuple[dict[str, Any], ...] = ()
+    negated_codes: frozenset[str] = frozenset()   # 诊断明确否认的要素
+    suspected_codes: frozenset[str] = frozenset()  # 诊断表述存疑的要素
+
+    @property
+    def uncertain(self) -> bool:
+        """是否存在**成不成立不确定**的要素（疑似表述）。"""
+        return bool(self.suspected_codes)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -185,6 +270,8 @@ class CaseElements:
             "details": list(self.details),
             "resolvable": self.resolvable,
             "ambiguous": self.ambiguous,
+            "negated_codes": sorted(self.negated_codes),
+            "suspected_codes": sorted(self.suspected_codes),
         }
 
 
@@ -202,6 +289,8 @@ def case_elements(
     """
     elements = index.elements if index is not None else load_index(session, day).elements
     codes: set[str] = set()
+    negated: set[str] = set()
+    suspected: set[str] = set()
     details: list[str] = []
     ambiguous = False
 
@@ -242,12 +331,26 @@ def case_elements(
                 row_tags.append(row.icd_code)
 
         # 诊断名 / ICD 码 / 映射标签 统一按同一套规则归一为要素编码
+        #
+        # **病例侧要区分语气**（R10-B9）：「无2型糖尿病」「疑似2型糖尿病」
+        # 不是"有这个病"。否定与疑似都不计入命中。
         for chunk in ([name] if name else []) + row_tags:
-            matched = match_elements(chunk, list(elements))
-            if matched:
-                for el in matched:
+            hits = match_elements_detailed(chunk, list(elements))
+            confirmed = [h.element for h in hits if h.state == "confirmed"]
+            for hit in hits:
+                if hit.state == "negated":
+                    negated.add(hit.element.code)
+                elif hit.state == "suspected":
+                    suspected.add(hit.element.code)
+            if confirmed:
+                for el in confirmed:
                     codes.add(el.code)
-                details.append(f"{chunk}→{'/'.join(el.code for el in matched)}")
+                details.append(f"{chunk}→{'/'.join(el.code for el in confirmed)}")
+            elif hits:
+                states = {h.state for h in hits}
+                label = "否定" if states == {"negated"} else "疑似"
+                details.append(
+                    f"{chunk}→{'/'.join(h.element.code for h in hits)}（{label}，不计入命中）")
             elif chunk:
                 details.append(f"{chunk}→未匹配到已登记要素")
 
@@ -259,4 +362,6 @@ def case_elements(
         resolvable=bool(codes),
         ambiguous=ambiguous,
         governance=index.governance if index is not None else (),
+        negated_codes=frozenset(negated),
+        suspected_codes=frozenset(suspected),
     )

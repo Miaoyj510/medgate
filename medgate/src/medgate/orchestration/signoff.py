@@ -39,9 +39,11 @@ from ..codes import (
     EVENT_HUMAN_REJECTED,
     EVENT_HUMAN_SIGNED,
     HB_SIGNOFF_FIELDS,
+    STATUS_BLOCKED,
     HB_SIGNOFF_ROLE,
     ROLE_CLINICAL_PHARMACIST,
     ROLE_COST_REVIEWER,
+    ROLE_RULE_MAINTAINER,
     SIGNOFF_AGREE,
     SIGNOFF_ESCALATE,
     SIGNOFF_REJECT,
@@ -49,6 +51,7 @@ from ..codes import (
 from ..models import (
     CASE_APPEALED,
     CASE_APPEAL_PACKET,
+    CASE_BLOCKED,
     CASE_ARCHIVED,
     CASE_ARCHIVING,
     CASE_G1_BOTH_SIGNED,
@@ -56,6 +59,8 @@ from ..models import (
     CASE_G1_DRUG_SIGNED,
     CASE_G1_PENDING,
     CASE_G1_REJECTED,
+    CASE_G1_SIGNED_OVERRIDE,
+    CASE_G2_UPHELD,
     CASE_G2_PENDING,
     CASE_REVIEWING,
     GATE_COST,
@@ -79,6 +84,7 @@ CROSS_ROLES = (ROLE_COST_REVIEWER, ROLE_CLINICAL_PHARMACIST)
 
 # 禁止签核的状态（R7-B2）
 _SIGN_FORBIDDEN_STATES = {
+    CASE_BLOCKED: "硬阻断件（版本不可解析 / 版本声明冲突），不得进入签核",
     CASE_G1_REJECTED: "已驳回（整件挂起），须先退回医师修改后重提",
     CASE_APPEALED: "申诉期间原结论冻结",
     CASE_APPEAL_PACKET: "申诉复核中",
@@ -86,6 +92,26 @@ _SIGN_FORBIDDEN_STATES = {
     CASE_ARCHIVING: "已进入归档",
     CASE_ARCHIVED: "已归档（不可再签）",
 }
+
+# 哪些签核结论**算作"这一侧已签"**：
+#   · agree  = 认可线索；
+#   · waived = 对侧声明"该侧无可判定内容"（R8-Q1 决策的显式出口）；
+#   · escalate（升级但不放行，DG-9）与 reject（整件挂起）**不算**。
+# 此前 escalate 的闸门也被算进"已签"，另一侧一签就变成双岗齐备、案件可归档，
+# "升级不放行"形同虚设（R10-B8）。
+_SIGNED_CONCLUSIONS = (SIGNOFF_AGREE, "waived")
+
+# 允许进入归档的案件状态（PRD 8.5）。
+# 复议回环会产生三类后置状态：
+#   · G1_SIGNED_OVERRIDE —— 撤销线索，重新签核生效 → 可归档；
+#   · G2_UPHELD          —— 维持原结论，结论已定   → 可归档；
+#   · RULE_FIX / G2_PENDING —— 还没结论（要修规则 / 升级人工）→ 不可归档。
+# 此前只接受 G1_BOTH_SIGNED，申诉回环走到终点就是死路（R10-B7⑤）。
+_ARCHIVE_ALLOWED_STATES = (
+    CASE_G1_BOTH_SIGNED,
+    CASE_G1_SIGNED_OVERRIDE,
+    CASE_G2_UPHELD,
+)
 
 # 归档前必须齐备的证据四要素（FR-GATE-06 / HB-4）
 _EVIDENCE_FIELDS = ("rule_id", "quote", "source_ref", "version_triple")
@@ -249,7 +275,11 @@ def open_case(
     record.version_key_json = _dump(case_result.version_key)
     record.audit_ref = case_result.audit_ref
     record.updated_at = _now()
-    if not record.status or record.status == CASE_REVIEWING:
+    if getattr(case_result, "status", "") == STATUS_BLOCKED:
+        # 硬阻断件也要**入卷留痕**（PRD 8.11 / R10-B13）：
+        # 状态写 BLOCKED，不能写成 G1_PENDING —— 否则看起来像"在等签核"。
+        record.status = CASE_BLOCKED
+    elif not record.status or record.status == CASE_REVIEWING:
         record.status = CASE_G1_PENDING
     _sync_pending_actions(session, record)
     session.flush()
@@ -518,7 +548,12 @@ def sign(
             "role": role, "actor": actor, "reason": reason,
         })
     else:
-        signed_gates = {row.gate for row in current} | {gate}
+        # **只认"认可"**：升级（escalate）是"升级但不放行"（DG-9），
+        # 此前把 escalate 的闸门也算进已签集合 → 另一侧一签就变成
+        # G1_BOTH_SIGNED，案件可归档，"升级不放行"形同虚设（R10-B8）。
+        signed_gates = {
+            row.gate for row in current if row.conclusion in _SIGNED_CONCLUSIONS
+        } | {gate}
         if GATE_COST in signed_gates and GATE_DRUG in signed_gates:
             record.status = CASE_G1_BOTH_SIGNED
         elif gate == GATE_COST:
@@ -580,7 +615,7 @@ def _pending_gates(session: Session, record: CaseRecord) -> list[dict[str, Any]]
                 SignoffRecord.case_id == record.case_id,
                 SignoffRecord.round == (record.round or 1),
             )
-        ).all()
+        ).all() if row.conclusion in _SIGNED_CONCLUSIONS
     }
     pending: list[dict[str, Any]] = []
     for gate, role in required.items():
@@ -680,6 +715,33 @@ def waive_gate(
         return {"ok": False, "reason": _SIGN_FORBIDDEN_STATES[record.status],
                 "hard_block": "STATE"}
 
+    # 声明人资格（R10-B7④）：文档写明"只能由被免除那一岗之外的另一方
+    # 或规则维护岗声明"，此前只把 actor/role **记下来**、不核验 ——
+    # 任何在册账户都能替对方声明"这一侧没有判定内容"。
+    actor_roles = _actor_roles(session, actor)
+    other_role = GATE_ROLE[GATE_DRUG if gate == GATE_COST else GATE_COST]
+    if role not in actor_roles:
+        _audit(session, case_id, "human.gate.denied", {
+            "gate": gate, "actor": actor, "role": role,
+            "actor_roles": actor_roles, "reason": "声明人未登记该角色资格",
+            "hard_block": HB_SIGNOFF_ROLE,
+        })
+        session.flush()
+        return {"ok": False, "status": record.status,
+                "reason": f"声明人「{actor}」未登记「{role}」资格",
+                "hard_block": HB_SIGNOFF_ROLE}
+    if role not in (other_role, ROLE_RULE_MAINTAINER):
+        _audit(session, case_id, "human.gate.denied", {
+            "gate": gate, "actor": actor, "role": role,
+            "reason": "免除声明只能由对侧岗位或规则维护岗作出",
+            "hard_block": HB_SIGNOFF_ROLE,
+        })
+        session.flush()
+        return {"ok": False, "status": record.status,
+                "reason": (f"「{gate}」侧的免除声明只能由对侧岗位「{other_role}」"
+                           f"或规则维护岗作出，当前声明角色为「{role}」"),
+                "hard_block": HB_SIGNOFF_ROLE}
+
     snapshot = _clue_snapshot(record)
     # 只有"该侧确实一条线索都没有"才允许免除
     side_types = {"cost": ("fee_line",), "drug": ("prescription", "drug_pair")}[gate]
@@ -709,7 +771,7 @@ def waive_gate(
                 SignoffRecord.case_id == case_id,
                 SignoffRecord.round == (record.round or 1),
             )
-        ).all()
+        ).all() if row.conclusion in _SIGNED_CONCLUSIONS
     } | {gate}
     if GATE_COST in signed_gates and GATE_DRUG in signed_gates:
         record.status = CASE_G1_BOTH_SIGNED
@@ -831,7 +893,7 @@ def archive_case(
     ).first()
     if record is None:
         return {"ok": False, "reason": f"案件 {case_id} 不存在"}
-    if record.status != CASE_G1_BOTH_SIGNED:
+    if record.status not in _ARCHIVE_ALLOWED_STATES:
         _audit(session, case_id, "case.archive.denied", {
             "actor": actor, "status": record.status, "hard_block": "HB-6",
         })

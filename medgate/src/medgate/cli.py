@@ -403,6 +403,269 @@ def _cmd_catalog_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def _cmd_import_rule_batches(args: argparse.Namespace) -> int:
+    """S1：两库规则批次登记。"""
+    from .rules import import_rule_batches
+
+    with session_scope() as session:
+        report = import_rule_batches(args.file, session)
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(report.to_text())
+    return 0 if report.ok else 1
+
+
+def _cmd_import_rule_candidates(args: argparse.Namespace) -> int:
+    """S2~S8：候选规则导入（分类 / 边界 / 绑定 / 样例抽检）。"""
+    from .rules import import_rule_candidates
+
+    with session_scope() as session:
+        report = import_rule_candidates(args.file, session)
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(report.to_text())
+    return 0 if report.ok else 1
+
+
+def _cmd_import_rule_codes(args: argparse.Namespace) -> int:
+    """规则号注册表：code → 台账号（按启用区间）。"""
+    from .rules import import_rule_codes
+
+    with session_scope() as session:
+        report = import_rule_codes(args.file, session)
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(report.to_text())
+    return 0 if report.ok else 1
+
+
+def _cmd_rules_release(args: argparse.Namespace) -> int:
+    """发布 / 灰度一条已确认的候选规则（R10-B1：此前无任何入口）。"""
+    from .rules import release_rule
+
+    effective_from = None
+    if args.effective_from:
+        from .catalog.importer import _parse_date
+
+        effective_from = _parse_date(args.effective_from)
+        if effective_from is None:
+            print(f"生效日期无法解析：{args.effective_from!r}", file=sys.stderr)
+            return 2
+    with session_scope() as session:
+        result = release_rule(
+            session,
+            rule_code=args.rule_code,
+            namespace=args.namespace,
+            scope_type=args.scope_type,
+            scope_value=args.scope_value,
+            effective_from=effective_from,
+            released_by=args.released_by,
+            version=args.version,
+        )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(result, ensure_ascii=False))
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_rules_rollback(args: argparse.Namespace) -> int:
+    """回滚一条发布（R10-B1：此前无任何入口）。"""
+    from .rules import rollback_release
+
+    with session_scope() as session:
+        result = rollback_release(session, release_id=args.release_id, reason=args.reason)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(result, ensure_ascii=False))
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_rules_production(args: argparse.Namespace) -> int:
+    """当日生效的生产规则集（已确认 + 已发布 + 在生效期内 + 落在灰度范围内）。"""
+    from .rules import production_rules
+
+    with session_scope() as session:
+        rules = production_rules(session, department=args.department)
+    ambiguous = rules.pop("__ambiguous__", None)
+    payload = {
+        "count": len(rules),
+        "rules": [
+            {k: v for k, v in item.items() if k != "release"}
+            | {"release": {
+                "version": item["release"].version,
+                "scope_type": item["release"].scope_type,
+                "scope_value": item["release"].scope_value,
+                "effective_from": item["release"].effective_from.isoformat(),
+            }}
+            for k, item in rules.items()
+        ],
+        "ambiguous": ambiguous,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"生产规则数：{payload['count']}")
+        for item in payload["rules"]:
+            print(f"  {item['rule_code']}::{item['namespace']} "
+                  f"族={item.get('classification')} "
+                  f"范围={item['release']['scope_type']}"
+                  f"/{item['release']['scope_value'] or '-'}")
+    return 0
+
+
+
+def _cmd_register_credential(args: argparse.Namespace) -> int:
+    """给账户签发接口令牌（R10-B7：身份必须有凭据）。
+
+    令牌只存 sha256 哈希；明文只在这一次输出，丢了就重新签发。
+    """
+    from .auth import issue_token, register_credential
+
+    token = args.token or issue_token()
+    with session_scope() as session:
+        result = register_credential(
+            session, args.actor, token,
+            label=args.label,
+        )
+    if not result.get("ok"):
+        print(str(result.get("reason")), file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({**result, "token": token}, ensure_ascii=False, indent=2))
+    else:
+        print(f"账户：{args.actor}")
+        print(f"令牌：{token}")
+        print("（请只在这次保存；库里只存哈希，丢了只能重新签发）")
+    return 0
+
+
+def _cmd_import_credentials(args: argparse.Namespace) -> int:
+    """导入接口凭据（仅限试点与演示）。"""
+    from .auth import import_credentials
+
+    with session_scope() as session:
+        report = import_credentials(args.file, session)
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(report.to_text())
+    return 0 if report.ok else 1
+
+
+
+def _cmd_rules_board(args: argparse.Namespace) -> int:
+    """规则迭代看板（FR-APPEAL-05）。"""
+    from .rules import rule_iteration_board
+
+    with session_scope() as session:
+        board = rule_iteration_board(session)
+    print(json.dumps(board, ensure_ascii=False, indent=2) if args.json
+          else "\n".join(
+              f"{row['rule_code']} 命中={row['hits']} 申诉={row['appeals']} "
+              f"驳回率={row['reject_rate']}"
+              for row in board["rules"]))
+    return 0
+
+
+def _cmd_rule_false_positives(args: argparse.Namespace) -> int:
+    """疑似误报规则清单（FR-RULE-06）。"""
+    from .rules import suspected_false_positives
+
+    with session_scope() as session:
+        rows = suspected_false_positives(session, threshold=args.threshold,
+                                        min_samples=args.min_samples)
+    print(json.dumps(rows, ensure_ascii=False, indent=2) if args.json
+          else "\n".join(f"{r['rule_code']} 驳回率={r['reject_rate']}" for r in rows))
+    return 0
+
+
+def _cmd_record_human_finding(args: argparse.Namespace) -> int:
+    """登记一条**人工**发现的问题（规则没报但人发现了）。"""
+    from .rules import record_human_finding
+
+    with session_scope() as session:
+        row = record_human_finding(
+            session, args.case_id,
+            rule_code=args.rule_code, subject_type=args.subject_type,
+            subject_ref=args.subject_ref, category=args.category)
+        session.commit()
+    print(json.dumps({"ok": True, "id": row.id, "rule_code": row.rule_code},
+                     ensure_ascii=False))
+    return 0
+
+
+def _cmd_shadow_run(args: argparse.Namespace) -> int:
+    """影子运行一次（只记录命中，不干预判定）。"""
+    from .evaluation import run_shadow
+
+    case = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    with session_scope() as session:
+        result = run_shadow(session, case)
+        session.commit()
+    print(json.dumps(result, ensure_ascii=False, indent=2) if args.json
+          else json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _cmd_shadow_summary(args: argparse.Namespace) -> int:
+    """影子运行汇总（命中分布与差异统计）。"""
+    from .evaluation import shadow_summary
+
+    with session_scope() as session:
+        summary = shadow_summary(session)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_scan_overdue_signoffs(args: argparse.Namespace) -> int:
+    """扫描超时未签的案件并升级（FR-GATE-05 / DG-9）。"""
+    from .orchestration.signoff import scan_overdue_signoffs
+
+    with session_scope() as session:
+        result = scan_overdue_signoffs(session, grace_hours=args.grace_hours)
+        session.commit()
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_dispatch_notifications(args: argparse.Namespace) -> int:
+    """把未投递的通知交给通知通道（FR-GATE-02）。"""
+    from .orchestration.signoff import dispatch_notifications
+
+    with session_scope() as session:
+        result = dispatch_notifications(session)
+        session.commit()
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_notifications(args: argparse.Namespace) -> int:
+    """某案件的通知清单。"""
+    from .orchestration.signoff import notifications_for
+
+    with session_scope() as session:
+        rows = notifications_for(session, args.case_id)
+    print(json.dumps(rows, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_replay_case(args: argparse.Namespace) -> int:
+    """按任意时点重建当时的规则版本、目录版本与签核轨迹（FR-GATE-04）。"""
+    from .orchestration.signoff import replay_case
+
+    with session_scope() as session:
+        result = replay_case(session, args.case_id)
+    print(json.dumps(result, ensure_ascii=False, indent=2) if args.json
+          else json.dumps(result, ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="medgate", description="MedGate 双闸门平台 CLI")
     parser.add_argument("--log-level", default=None, help="覆盖 LOG_LEVEL")
@@ -542,6 +805,98 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--file", required=True, help="原始病程 / 处方文本文件")
     p.add_argument("--case-id", default=None)
     p.set_defaults(func=_cmd_extract_elements)
+
+    p = sub.add_parser("import-rule-batches", help="导入两库规则批次（S1）")
+    p.add_argument("--file", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_import_rule_batches)
+
+    p = sub.add_parser("import-rule-candidates", help="导入候选规则（S2~S8）")
+    p.add_argument("--file", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_import_rule_candidates)
+
+    p = sub.add_parser("import-rule-codes", help="导入规则号注册表（code → 台账号）")
+    p.add_argument("--file", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_import_rule_codes)
+
+    p = sub.add_parser("rules-release", help="发布 / 灰度一条已确认的候选规则")
+    p.add_argument("--rule-code", required=True)
+    p.add_argument("--namespace", default=None, help="命名空间，默认 CN")
+    p.add_argument("--scope-type", default="global",
+                   choices=["global", "family", "dept"])
+    p.add_argument("--scope-value", default=None)
+    p.add_argument("--effective-from", default=None, help="默认取候选规则自身生效日")
+    p.add_argument("--released-by", default=None)
+    p.add_argument("--version", default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_rules_release)
+
+    p = sub.add_parser("rules-rollback", help="回滚一条规则发布")
+    p.add_argument("--release-id", type=int, required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_rules_rollback)
+
+    p = sub.add_parser("rules-production", help="当日生效的生产规则集")
+    p.add_argument("--department", default=None, help="按科室灰度时给出案件科室")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_rules_production)
+
+    p = sub.add_parser("register-credential", help="给账户签发接口令牌")
+    p.add_argument("--actor", required=True)
+    p.add_argument("--token", default=None, help="不指定则随机生成一枚")
+    p.add_argument("--label", default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_register_credential)
+
+    p = sub.add_parser("import-credentials", help="导入接口凭据（仅限试点与演示）")
+    p.add_argument("--file", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_import_credentials)
+
+    p = sub.add_parser("rules-board", help="规则迭代看板（FR-APPEAL-05）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_rules_board)
+
+    p = sub.add_parser("rule-false-positives", help="疑似误报规则清单（FR-RULE-06）")
+    p.add_argument("--threshold", type=float, default=0.3)
+    p.add_argument("--min-samples", type=int, default=3)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_rule_false_positives)
+
+    p = sub.add_parser("record-human-finding", help="登记一条人工发现的问题")
+    p.add_argument("--case-id", required=True)
+    p.add_argument("--rule-code", required=True)
+    p.add_argument("--subject-type", required=True)
+    p.add_argument("--subject-ref", required=True)
+    p.add_argument("--category", default=None)
+    p.set_defaults(func=_cmd_record_human_finding)
+
+    p = sub.add_parser("shadow-run", help="影子运行一次")
+    p.add_argument("--file", required=True, help="案件 JSON")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_shadow_run)
+
+    p = sub.add_parser("shadow-summary", help="影子运行汇总")
+    p.set_defaults(func=_cmd_shadow_summary)
+
+    p = sub.add_parser("scan-overdue-signoffs", help="扫描超时未签并升级（FR-GATE-05）")
+    p.add_argument("--grace-hours", type=int, default=24)
+    p.set_defaults(func=_cmd_scan_overdue_signoffs)
+
+    p = sub.add_parser("dispatch-notifications", help="投递未送达的通知（FR-GATE-02）")
+    p.set_defaults(func=_cmd_dispatch_notifications)
+
+    p = sub.add_parser("notifications", help="某案件的通知清单")
+    p.add_argument("--case-id", required=True)
+    p.set_defaults(func=_cmd_notifications)
+
+    p = sub.add_parser("replay-case", help="按时点回放案件（FR-GATE-04）")
+    p.add_argument("--case-id", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_replay_case)
 
     p = sub.add_parser("query-catalog", help="目录确定性查询")
     p.add_argument("--name", required=True, help="通用名 / 商品名 / 院内名")

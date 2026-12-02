@@ -25,11 +25,19 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from ..catalog.query import MATCH_CANDIDATE, MATCH_EXACT, PURPOSE_EXISTENCE, query_catalog
+from ..models.coding import CODE_SYSTEMS
 from ..catalog.version import VersionKey, assert_resolved, canonical_region_codes
 from ..coding.review import code_system_of, review_lines
+from ..rules.resolver import (
+    LedgerEvaluator,
+    bind_clues,
+    fee_line_facts,
+)
 from ..codes import (
     CATEGORY_GROUP,
+    CATEGORY_INFO_MISSING,
     PROTOCOL_OUT,
+    RULE_INFO,
     RULE_PROTOCOL,
     CATALOG_CANDIDATE,
     CATALOG_NOT_FOUND,
@@ -70,6 +78,8 @@ class CostGateResult:
     coverage: dict[str, Any] = field(default_factory=dict)
     mapping_backlog: tuple[dict[str, Any], ...] = ()
     governance_backlog: tuple[dict[str, Any], ...] = ()
+    # 台账接线摘要（R10-B1）：判定层用了哪条台账规则、哪些族还没发布
+    rule_binding: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +88,7 @@ class CostGateResult:
             "coverage": self.coverage,
             "mapping_backlog": list(self.mapping_backlog),
             "governance_backlog": list(self.governance_backlog),
+            "rule_binding": dict(self.rule_binding),
         }
 
 
@@ -95,6 +106,7 @@ def run_cost_gate(
     version_key: VersionKey,
     *,
     diagnoses: list[dict[str, Any]] | None = None,
+    department: str | None = None,
 ) -> CostGateResult:
     """对一批费用明细执行闸门一核对。"""
     # 版本未唯一解析 → 直接阻断，不进入判定（R3-B5）
@@ -112,6 +124,13 @@ def run_cost_gate(
     covered = 0
     clued = 0
     clean = 0
+    # 台账接线用的事实与编码（R10-B1）
+    facts_by_ref: dict[str, dict[str, Any]] = {}
+    codes_by_ref: dict[str, Any] = {}
+    ledger = LedgerEvaluator(
+        session, day=version_key.service_date,
+        regions=regions, department=department,
+    )
 
     for index, line in enumerate(lines, start=1):
         line_ref = str(line.get("line_ref") or f"L{index}")
@@ -122,6 +141,7 @@ def run_cost_gate(
 
         line_clues: list[dict[str, Any]] = []
         line_reasons: list[str] = []
+        scope_elements: tuple[str, ...] = ()
 
         coding_row = coding_by_ref.get(line_ref)
         if coding_row is not None:
@@ -131,10 +151,51 @@ def run_cost_gate(
         # 服务项目、耗材、诊断类编码**不适用**药品目录与药品限价；
         # 仍按药品去查目录会把每一行服务项目都误报成"目录不符"。
         code_system = None
-        if coding_row is not None and coding_row.mapped_code:
-            code_system = code_system_of(session, coding_row.mapped_code,
+        mapped_code = coding_row.mapped_code if coding_row is not None else None
+        if mapped_code:
+            code_system = code_system_of(session, mapped_code,
                                          version_key.service_date)
-        drug_like = code_system in (None, "药品分类与代码")
+        # 编码体系分流（FR-CAT-03）：
+        #   · 药品分类与代码 → 按药品判定（目录 / 支付范围 / 限价都适用）
+        #   · 医用耗材 / 医疗服务项目 / ICD-* → **不适用**药品目录与限价
+        #   · **体系无法识别** → 不得默认走任一侧
+        #
+        # 此前 `code_system in (None, "药品分类与代码")` 把"体系未知"和
+        # "体系为空"一并当成了药品以外，于是：
+        #   · 未知体系 → drug_like=False → catalog_ok 被强制置 True
+        #     → 目录 / 支付范围 / 限价**全部跳过**，整行免检放行；
+        #   · 单价 9999 元的明细也判 covered=True、零线索。
+        #
+        # 方向是**放行**——这是最坏的方向。CR-1「不确定取更不出结论的一侧」：
+        # 体系认不出来，就不能判定它不适用；应出「编码体系不可识别」线索
+        # 并计入未判定，而不是当成"非药品行"跳过。
+        #
+        # **注意区分两种"没有体系"**：
+        #   · 压根没有映射出医保码（映射缺失 / 要素缺失）
+        #     → 编码层已经出过线索了，不能再叠一条"体系不可识别"；
+        #     且此时按药品判定（目录比对照做），否则会漏掉"目录不符"；
+        #   · 有医保码但查不到它属于哪套体系（脏数据）
+        #     → 这才是"体系不可识别"，必须出线索并计入未判定。
+        if not mapped_code:
+            # 没有医保码：体系无从谈起，编码层已负责报缺失。
+            drug_like = True
+            system_unknown = False
+        elif code_system is None:
+            drug_like = False
+            system_unknown = True
+        elif code_system == "药品分类与代码":
+            drug_like = True
+            system_unknown = False
+        elif code_system in CODE_SYSTEMS:
+            # 明确是耗材 / 医疗服务项目 / 诊断类编码 → 不适用药品目录与限价
+            drug_like = False
+            system_unknown = False
+        else:
+            # 体系取值**不在五大体系内** → 不可识别（R10-B5）。
+            # 此前这种取值落进 `else` 被当成"非药品行"整行免检放行，
+            # 单价 9999 元的明细也能 covered=True、零线索。
+            drug_like = False
+            system_unknown = True
 
         # --- 目录（1.4）：未精确命中要出线索（R4-B7）---
         cat = query_catalog(session, name=name, spec=spec, purpose=PURPOSE_EXISTENCE,
@@ -142,7 +203,29 @@ def run_cost_gate(
         entry = cat.entries[0].entry if (cat is not None and cat.entries) else None
         catalog_ok = bool(cat is not None and cat.match_type == MATCH_EXACT
                           and entry is not None)
-        if not drug_like:
+        if system_unknown:
+            # 编码体系不可识别：该行无法判定适用哪套标准 →
+            # 出线索、计入未判定，**不得**当成"非药品行"免检放行（R10-B5）。
+            catalog_ok = False
+            line_clues.append(_annotate({
+                "category": CATEGORY_INFO_MISSING,
+                "rule_code": RULE_INFO,
+                "quote": (
+                    f"医保编码 {mapped_code} 所属体系无法识别，"
+                    "无法判断该明细适用哪套编码标准（不得按任一侧默认放行）"
+                ),
+                "source_ref": "code_mapping（编码库）",
+                "version_triple": version_key.version_triple,
+                "confidence": 0.95,
+                "undetermined_reason": "编码体系不可识别，需确认该编码归属哪套标准",
+                "detail": {
+                    "code": mapped_code,
+                    "code_system": code_system,
+                    "known_systems": list(CODE_SYSTEMS),
+                },
+            }, line_ref))
+            line_reasons.append("编码体系不可识别，无法判断适用的判定标准")
+        elif not drug_like:
             # 非药品行：目录比对不适用（服务项目不在药品目录里）
             catalog_ok = True
         if not catalog_ok and cat is not None:
@@ -199,6 +282,7 @@ def run_cost_gate(
                 source_ref=entry.source_ref,
             )
             scope_state = scope.state
+            scope_elements = tuple(scope.case_elements)
             if scope.clue:
                 line_clues.append(_annotate(scope.clue, line_ref))
             if not scope.determined:
@@ -236,6 +320,40 @@ def run_cost_gate(
                 line_reasons.append(price_eval.reason or "限价不可比")
             elif not price_eval.determined:
                 line_reasons.append(price_eval.reason or "限价未判定")
+
+        # --- 台账规则参与判定（R10-B1）---
+        # 台账里已发布的规则**真的参与判定**：
+        #   · 命中 → 出线索，依据是台账规则号 + 原条款文本；
+        #   · 未命中但内置依据判了违规 → 口径冲突（bind_clues 里降为未判定）；
+        #   · 属地增补比国家标准更严 → 以台账为准出线索（属地优先，FR-RULE-05）。
+        facts = fee_line_facts(
+            {"price": price, "unit": unit, "spec": spec},
+            limit_price=getattr(entry, "limit_price", None) if entry is not None else None,
+        )
+        if scope_elements:
+            facts["scope.elements"] = list(scope_elements)
+        facts_by_ref[line_ref] = facts
+        codes = {c for c in (line.get("local_code"), line.get("code"), mapped_code) if c}
+        codes_by_ref[line_ref] = codes
+        for family in ("COST-LIMIT", "COST-SCOPE"):
+            for hit in ledger.hits_for_line(family, line_ref, facts, codes):
+                category = hit.detail.get("category")
+                if any(c.get("category") == category for c in line_clues):
+                    # 内置依据已经出过同类别线索 → 由 bind_clues 改写规则号即可，
+                    # 不重复出线索（否则同一行会有两条同义线索）。
+                    continue
+                line_clues.append(_annotate({
+                    "category": category,
+                    "rule_code": hit.rule_code,
+                    "rule_namespace": hit.namespace,
+                    "rule_binding": "台账发布",
+                    "quote": hit.quote,
+                    "source_ref": hit.source_ref,
+                    "version_triple": version_key.version_triple,
+                    "confidence": 0.9,
+                    "undetermined_reason": None,
+                    "detail": hit.detail,
+                }, line_ref))
 
         code_ok = bool(coding_row and coding_row.covered)
         # not_applicable = 该判定线对这一行不适用（服务项目/耗材没有药品目录与限价），
@@ -279,6 +397,11 @@ def run_cost_gate(
             "dose_unit": line.get("dose_unit"),
             "dose_basis": line.get("dose_basis"),
             "catalog_match": cat.match_type if cat is not None else "not_applicable",
+            # 本行是否按**药品**判定：服务项目 / 耗材 / 诊断类编码不适用
+            # 药品目录与药品限价（FR-CAT-03 / FR-COST-08）。
+            # 跨闸门冲突检测要靠它排除非药品行——否则服务项目收费会被
+            # 报成"处方里没有这个药"（R10-B4）。
+            "drug_like": drug_like,
             "mapped_code": coding_row.mapped_code if coding_row else None,
             "scope_state": scope_state,
             "price_state": price_state,
@@ -287,6 +410,16 @@ def run_cost_gate(
             "clues": line_clues,
         })
         all_clues.extend(line_clues)
+
+    # --- 台账接线（R10-B1）：线索的规则号改从生产规则集解析 ---
+    rule_binding = bind_clues(
+        session, all_clues,
+        day=version_key.service_date,
+        facts_by_ref=facts_by_ref,
+        codes_by_ref=codes_by_ref,
+        regions=regions,
+        department=department,
+    )
 
     total = len(lines)
     coverage = {
@@ -307,4 +440,5 @@ def run_cost_gate(
         coverage=coverage,
         mapping_backlog=coding.mapping_backlog,
         governance_backlog=tuple(governance),
+        rule_binding=rule_binding.to_dict(),
     )

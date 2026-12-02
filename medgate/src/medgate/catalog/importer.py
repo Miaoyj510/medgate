@@ -349,7 +349,7 @@ def validate_row(row: dict[str, Any], row_no: int) -> list[RowIssue]:
     return issues
 
 
-def _sync_protocol(session: Session, entry: CatalogEntry, raw_period: str | None) -> None:
+def _sync_protocol(session: Session, entry: CatalogEntry, raw_period: str | None) -> str | None:
     """把目录里的「协议期」列落成 `drug_protocol` 行（FR-CAT-07）。
 
     目录文件里协议期是一列（如 `2026-12-31`），本项目按**协议期截止日**解释，
@@ -360,13 +360,21 @@ def _sync_protocol(session: Session, entry: CatalogEntry, raw_period: str | None
 
     text = (raw_period or "").strip()
     end = _parse_date(text) if text else None
+    if text and end is None:
+        # 协议期写成一句人话（"详见协议"）而解析不出日期：
+        # 此前照落 protocol_end=None → protocol.py 只在「起止都没有」时判未判定，
+        # 于是"有起始无截止"被判成 PROTOCOL_WITHIN / determined=True，
+        # 等于把"协议期不可读"读成"永远在协议期内"（R10-B10，方向是放行）。
+        # 这里**不落协议期行**：没有协议期行时 protocol.py 判 PROTOCOL_NONE，
+        # 即"支付状态不可判定"（不给结论）。
+        return text
     existing = session.scalars(
         select(DrugProtocol).where(DrugProtocol.catalog_entry_id == entry.id)
     ).first()
     if not text:
         if existing is not None:
             session.delete(existing)
-        return
+        return None
     if existing is None:
         session.add(DrugProtocol(
             catalog_entry_id=entry.id,
@@ -374,10 +382,11 @@ def _sync_protocol(session: Session, entry: CatalogEntry, raw_period: str | None
             protocol_end=end,
             scope_text=text,
         ))
-        return
+        return None
     existing.protocol_start = entry.effective_from
     existing.protocol_end = end
     existing.scope_text = text
+    return None
 
 
 def _to_entry(row: dict[str, Any]) -> CatalogEntry:
@@ -484,7 +493,13 @@ def import_catalog(
         if existing is None:
             session.add(entry)
             session.flush()
-            _sync_protocol(session, entry, row.get("protocol_period"))
+            _bad_period = _sync_protocol(session, entry, row.get("protocol_period"))
+            if _bad_period is not None:
+                report.issues.append(RowIssue(
+                    idx, "warning", "protocol_period",
+                    f"协议期无法解析为日期：{_bad_period!r}；该条目未落协议期行，"
+                    "协议期支付状态按「不可判定」处理（不给拒付结论）",
+                    raw_row))
             report.inserted += 1
             report.by_version[entry.catalog_version] = report.by_version.get(entry.catalog_version, 0) + 1
         else:
@@ -492,7 +507,13 @@ def import_catalog(
                          "limit_price", "price_public", "protocol_period", "source_ref"):
                 setattr(existing, attr, getattr(entry, attr))
             session.flush()
-            _sync_protocol(session, existing, row.get("protocol_period"))
+            _bad_period = _sync_protocol(session, existing, row.get("protocol_period"))
+            if _bad_period is not None:
+                report.issues.append(RowIssue(
+                    idx, "warning", "protocol_period",
+                    f"协议期无法解析为日期：{_bad_period!r}；该条目未落协议期行，"
+                    "协议期支付状态按「不可判定」处理（不给拒付结论）",
+                    raw_row))
             report.updated += 1
             report.by_version[entry.catalog_version] = report.by_version.get(entry.catalog_version, 0) + 1
     session.flush()
@@ -552,7 +573,8 @@ def _normalize_alias_row(raw: dict[str, Any]) -> dict[str, Any]:
             text = str(value).strip()
         row[name] = text
     row["alias_type"] = row.get("alias_type", "") or DEFAULT_ALIAS_TYPE
-    row["is_primary"] = row.get("is_primary", "") or row.get("主用映射", "") or "是"
+    # 留空保留为空串：**不**默认填"是"。留空 = 未声明主用（R10-B10）。
+    row["is_primary"] = row.get("is_primary", "") or row.get("主用映射", "")
     return row
 
 
@@ -575,7 +597,16 @@ def import_aliases(path: str | Path, session: Session) -> ImportReport:
         generic_name = row.get("generic_name", "")
         dosage_form = row.get("dosage_form", "")
         spec = row.get("spec", "")
-        is_primary = (row.get("is_primary", "") or "是") not in ("否", "false", "False", "0")
+        _primary_raw = str(row.get("is_primary", "") or "").strip()
+        if _primary_raw == "":
+            is_primary = False
+            report.issues.append(RowIssue(
+                idx, "warning", "is_primary",
+                "「主用映射」留空：按未声明主用处理（判定方按未唯一确定核对），"
+                "请显式标注「是/否」",
+                raw_row))
+        else:
+            is_primary = _primary_raw not in ("否", "false", "False", "0", "no", "NO")
         if not alias_name or not generic_name:
             report.issues.append(RowIssue(idx, "error", "alias_name",
                                           "别名与通用名均为必填", raw_row))

@@ -81,7 +81,22 @@ def import_code_links(path: str | Path, session: Session) -> ImportReport:
         old_code = row.get("旧项目编码") or ""
         price_version = row.get("价格版本") or ""
         source_ref = row.get("来源") or ""
-        is_primary = (row.get("主用映射") or "是") not in ("否", "false", "False", "0")
+        # 「主用映射」留空 **不等于** 主用。
+        # 此前 `(row.get("主用映射") or "是")` 让"一条标否 + 一条留空"被当成
+        # 主用唯一确定 —— 与本文件 docstring「没有主用标记须按未唯一确定」相反，
+        # 方向是**放行**（R10-B10）。
+        # 留空按"未声明主用"处理：落为非主用 + 导入报告进治理待办。
+        _primary_raw = str(row.get("主用映射") or "").strip()
+        if _primary_raw == "":
+            is_primary = False
+            report.issues.append(RowIssue(
+                idx, "warning", "主用映射",
+                "「主用映射」留空：按未声明主用处理（判定方按未唯一确定核对），"
+                "请显式标注「是/否」",
+                raw_row,
+            ))
+        else:
+            is_primary = _primary_raw not in ("否", "false", "False", "0", "no", "NO")
         eff_from = _parse_date(row.get("生效日期") or "")
         eff_to = _parse_date(row.get("失效日期") or "")
 
