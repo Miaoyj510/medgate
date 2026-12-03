@@ -59,6 +59,22 @@ class CatalogQueryIn(VersionKeyIn):
     spec: str | None = None
     purpose: str = "EXISTENCE"
 
+    @field_validator("purpose")
+    @classmethod
+    def _check_purpose(cls, v: str) -> str:
+        """非法用途要返 422 + 可读原因，不是 500（R14-S-9）。
+
+        `query_catalog` 遇到未知用途会抛 `ValueError`，此前接口层没有接住，
+        于是**公开面**上任意一个字符串都能打出 500。用途值域在接口边界
+        就钉死，库层那道校验保留作纵深防御。
+        """
+        from .catalog.query import PURPOSES
+
+        if v not in PURPOSES:
+            raise ValueError(
+                "未知的查询用途：" + str(v) + "；可选：" + " / ".join(PURPOSES))
+        return v
+
 
 class FeeReviewIn(VersionKeyIn):
     lines: list[dict[str, Any]] = Field(default_factory=list)

@@ -50,7 +50,7 @@ echo "[3/5] 静态检查 ruff"
 "${PY}" -m ruff check medgate/src medgate/tests
 
 echo "[4/5] 全量单元测试"
-"${PY}" -m pytest medgate/tests -q
+"${PY}" -m pytest medgate/tests
 
 echo "[5/5] 目录导入冒烟"
 "${PY}" scripts/smoke_catalog.py
