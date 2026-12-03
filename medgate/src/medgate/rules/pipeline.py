@@ -593,6 +593,17 @@ def release(
         return {"ok": False, "reason": "边界项/跨类规则不得直接发布，须先拆分到单闸门"}
     if not candidate.binding_ok:
         return {"ok": False, "reason": "数据绑定失败，不得发布"}
+    if candidate.dsl_json:
+        # 坏 DSL 不得发布（R12-S-6'）：此前 `dsl_json='{broken'` 照样 release 成功，
+        # 求值时异常被吞成 []/continue —— 台账"显示已核验"却**从不参与判定**，
+        # 且零痕迹。防线此前只在导入侧（新候选 binding_ok=False），
+        # 已确认的候选被手改 DSL 就能绕过。
+        try:
+            Dsl.from_dict(json.loads(candidate.dsl_json))
+        except (ValueError, TypeError, KeyError) as exc:
+            return {"ok": False, "reason": (
+                f"候选规则的 DSL 无法解析（{exc}），不得发布："
+                "台账无法核验却显示已核验")}
     release_row = RuleRelease(
         rule_code=candidate.rule_code,
         namespace=candidate.namespace or "CN",
@@ -648,6 +659,21 @@ def find_candidate(
     return rows[0]
 
 
+def _signer_roles(session: Session, actor: str | None) -> list[str]:
+    """某人在**签核资格表**里登记的角色（与 orchestration.signoff 同源）。
+
+    这里本地实现一份是为避免 `rules` 包反向依赖 `orchestration`（循环导入）。
+    """
+    from ..models import SignerRegistry
+    from sqlalchemy import select
+
+    if not actor:
+        return []
+    return [row.role for row in session.scalars(
+        select(SignerRegistry).where(SignerRegistry.actor == actor)
+    ).all()]
+
+
 def release_rule(
     session: Session,
     *,
@@ -670,10 +696,17 @@ def release_rule(
     """
     from ..codes import ROLE_RULE_MAINTAINER
 
-    if actor_roles is not None and ROLE_RULE_MAINTAINER not in actor_roles:
+    if actor_roles is None:
+        # **库层自查**（R12-S-4''）：此前 `actor_roles=None`（默认值）即**跳过**校验 ——
+        # 库层防线依赖调用者自觉，与 Q-2' 裁决"发布权按资格表判定"不符。
+        # 现在没传角色时，用发布人自己去资格表查；查不到即拒绝。
+        actor_roles = _signer_roles(session, released_by)
+    if ROLE_RULE_MAINTAINER not in actor_roles:
         return {"ok": False, "reason": (
             f"发布规则需要「{ROLE_RULE_MAINTAINER}」角色，"
-            f"当前角色为 {'/'.join(actor_roles) or '（无）'}")}
+            f"当前角色为 {'/'.join(actor_roles) or '（无）'}"
+            + (f"（发布人 {released_by!r} 未在资格表登记）"
+               if not actor_roles and released_by else ""))}
     candidate = find_candidate(session, rule_code, namespace)
     if candidate is None:
         return {"ok": False, "reason": (
@@ -721,15 +754,27 @@ def rollback_release(session: Session, *, release_id: int, reason: str) -> dict[
 
 
 def active_releases(session: Session, day: date | None = None) -> list[RuleRelease]:
-    """当前生效的规则发布（未回滚、在生效期内）。"""
+    """在 `day` 当日生效的规则发布（FR-GATE-04：重建**当时**的规则版本）。
+
+    R12-S-4'：此前一律按"现在"过滤 `rolled_back_at is None` ——
+    回滚一条规则会把**更早生效期**的发布从历史重建里一并抹掉，
+    于是「按就诊日回放当时生效的规则」在回滚场景下不成立。
+    现在：**回滚只对回滚之后的日子生效** —— 在回滚日之前的历史重建里，
+    这条发布当时确实生效过，应当算数。
+    """
     day = day or date.today()
     rows = session.scalars(select(RuleRelease).order_by(RuleRelease.id)).all()
-    return [
-        row for row in rows
-        if row.rolled_back_at is None
-        and row.effective_from <= day
-        and (row.effective_to is None or row.effective_to >= day)
-    ]
+    out: list[RuleRelease] = []
+    for row in rows:
+        if row.effective_from > day:
+            continue
+        if row.effective_to is not None and row.effective_to < day:
+            continue
+        if row.rolled_back_at is not None and row.rolled_back_at.date() <= day:
+            # 回滚发生在 `day` 当日或更早 → 这条发布在该日已不生效
+            continue
+        out.append(row)
+    return out
 
 
 def _national_namespace_clause():

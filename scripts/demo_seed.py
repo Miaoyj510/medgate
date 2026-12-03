@@ -24,10 +24,13 @@ sys.path.insert(0, str(ROOT / "medgate" / "src"))
 DEFAULT_DB = ROOT / "medgate" / "data" / "demo.db"
 SEED = ROOT / "medgate" / "seed"
 
+# 规则维护岗账户名（发布权归属，R12-S-4''：发布人须在资格表登记）
+KEEPER_ACTOR = "王维护"
+
 DEMO_ACCOUNTS = [
-    ("李医保", "医保办审核员", "demo-token-li-yibao"),
+    ("李医保", "医保办审核员", "demo-token-li-yibao-01"),
     ("张药师", "临床药师", "demo-token-zhang-yaoshi"),
-    ("王维护", "规则维护岗", "demo-token-wang-weihu"),
+    (KEEPER_ACTOR, "规则维护岗", "demo-token-wang-weihu"),
     ("赵医保", "医保办审核员", "demo-token-zhao-yibao"),
     ("孙药师", "临床药师", "demo-token-sun-yaoshi"),
 ]
@@ -133,7 +136,11 @@ def build(db_path: Path, *, reset: bool = False) -> None:
         for actor, role, _token in DEMO_ACCOUNTS:
             register_signer(session, actor, role)
         for actor, _role, token in DEMO_ACCOUNTS:
-            register_credential(session, actor, token, label="演示凭据（非真实凭据）")
+            # 库层会校验令牌长度（R12-S-9''），失败要**说出来**而不是静默跳过
+            result = register_credential(session, actor, token,
+                                        label="演示凭据（非真实凭据）")
+            if not result.get("ok"):
+                raise SystemExit(f"演示凭据登记失败（{actor}）：{result.get('reason')}")
         session.commit()
 
         # 发布两条限价规则：一条国家规则、一条南昌属地增补
@@ -148,8 +155,10 @@ def build(db_path: Path, *, reset: bool = False) -> None:
                 confirm(session, candidate, reviewer=f"{role}·王", role=role,
                         note="核对原文无误")
             session.flush()
+            # 发布人必须是**资格表里登记过的自然人**（R12-S-4''：
+            # 库层自查发布权，不再依赖调用者自觉传 actor_roles）
             release_rule(session, rule_code=code, scope_type=scope_type,
-                         scope_value=scope_value, released_by="规则维护岗")
+                         scope_value=scope_value, released_by=KEEPER_ACTOR)
 
         # 受理两件示例案
         for case in (CASE_RICH, CASE_SIMPLE):

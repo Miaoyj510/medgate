@@ -31,7 +31,13 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from ..elements import case_elements, load_index, match_elements
+from ..elements import (
+    case_elements,
+    contradicted_required,
+    load_index,
+    match_elements,
+    negated_required,
+)
 from ..codes import RULE_SCOPE, SCOPE_VIOLATION
 
 SCOPE_NOT_RESTRICTED = "not_restricted"
@@ -148,26 +154,78 @@ def evaluate_scope(
             case_elements=tuple(sorted(case.codes)),
             reason="诊断映射命中多行，要素归属不唯一（未判定）",
         )
+    required_codes = {el.code for el in required}
+
+    # 矛盾记载 = 同一要素**既被确认又被明确否认**（R12-Z-3''）：
+    # 「病史无糖尿病 + 现病史2型糖尿病」是模板残留或录入错误。
+    # CR-1「不确定取更不出结论的一侧」：判未判定进人工。
+    # 此前费用侧单边判"确定不符"（且零线索）、用药侧单边判"确定命中"——
+    # 同一份病历两闸结论相反。
+    contradicted = contradicted_required(index, case, required_codes)
+    if contradicted:
+        return ScopeEvaluation(
+            state=SCOPE_UNKNOWN,
+            restriction_text=text,
+            required=tuple(sorted(required_codes)),
+            required_names=tuple(el.name for el in required),
+            case_elements=tuple(sorted(case.codes)),
+            relation=relation,
+            reason=(
+                "病例对要素 " + "、".join(contradicted)
+                + " 同时存在确认与否定记载（矛盾），无法确定是否满足限定条件，"
+                  "未判定（需人工确认）"
+            ),
+        )
+
     # 否定表述 = **确定没有**这个病（R11-Q-4'）：
     # 条款要求 E-DM-2TYPE、病例明确否认 E-DM-2TYPE → **确定不满足** →
     # 支付范围不符。此前落到下面的"要素缺失 → 未判定"分支，
     # 把"确定没有"说成"缺数据"，两处代码与注释三个口径。
-    negated_required = sorted(
-        set(case.negated_codes) & {el.code for el in required}
-    )
-    if negated_required:
+    #
+    # **必须带线索**（R12-Z-3''）：此前该分支只给 state=not_matched、
+    # **零线索**，而 gate 侧把 NOT_MATCHED 计为 covered
+    # → "确定不符"变成**静默放行**（最坏方向：拒付认定缺失）。
+    denied = negated_required(index, case, required_codes)
+    if denied:
+        denied_names = [el.name for el in required if el.code in denied]
+        clue = {
+            "category": SCOPE_VIOLATION,
+            "rule_code": RULE_SCOPE,
+            # 依据原文 = **限定条款原文**；"病例否认了哪个要素"是病例事实，
+            # 放进 detail 而不是 quote —— quote 只放依据原文（HB-4）。
+            "quote": text,
+            "source_ref": source_ref or "医保目录限定支付范围（备注列）",
+            "version_triple": triple,
+            "confidence": 0.85,
+            "undetermined_reason": None,
+            "detail": {
+                "required_elements": sorted(required_codes),
+                "required_names": [el.name for el in required],
+                "missed_elements": sorted(denied),
+                "missed_names": denied_names,
+                "case_elements": sorted(case.codes),
+                "diagnosis_mapping": list(case.details),
+                "relation": relation,
+                "negated": True,
+                "negation_reason": (
+                    "病例明确否认要素 " + "、".join(denied)
+                    + "（确定没有该病）→ 限定条件确定不满足"
+                ),
+            },
+        }
         return ScopeEvaluation(
             state=SCOPE_NOT_MATCHED,
             restriction_text=text,
-            required=tuple(el.code for el in required),
+            required=tuple(sorted(required_codes)),
             required_names=tuple(el.name for el in required),
-            missed=tuple(negated_required),
+            missed=tuple(denied),
             case_elements=tuple(sorted(case.codes)),
             relation=relation,
             reason=(
-                "病例明确否认要素 " + "、".join(negated_required)
+                "病例明确否认要素 " + "、".join(denied)
                 + "（确定没有该病）→ 限定条件确定不满足"
             ),
+            clue=clue,
         )
 
     if not case.resolvable:
@@ -210,7 +268,6 @@ def evaluate_scope(
 
     # 父子关系断裂 / 成环 → 祖先闭包不可信 → 未判定（R5-B6）
     broken = {g.get("code") for g in index.governance}
-    required_codes = {el.code for el in required}
     if (required_codes | set(case.codes)) & broken:
         return ScopeEvaluation(
             state=SCOPE_UNKNOWN,

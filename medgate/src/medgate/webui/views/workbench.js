@@ -157,15 +157,15 @@ function renderDetail() {
 
       <div class="coverage-row">
         <div class="cov"><div class="cov-label">费用明细 已核完</div>
-          <div class="cov-value">${costCov.covered_lines ?? 0}<small> / ${costCov.total_lines ?? 0}</small></div></div>
+          <div class="cov-value">${esc(costCov.covered_lines ?? 0)}<small> / ${esc(costCov.total_lines ?? 0)}</small></div></div>
         <div class="cov"><div class="cov-label">处方 已核完</div>
-          <div class="cov-value">${drugCov.covered_prescriptions ?? 0}<small> / ${drugCov.total_prescriptions ?? 0}</small></div></div>
+          <div class="cov-value">${esc(drugCov.covered_prescriptions ?? 0)}<small> / ${esc(drugCov.total_prescriptions ?? 0)}</small></div></div>
         <div class="cov"><div class="cov-label">费用侧 未判定</div>
-          <div class="cov-value">${costCov.undetermined_lines ?? 0}</div></div>
+          <div class="cov-value">${esc(costCov.undetermined_lines ?? 0)}</div></div>
         <div class="cov"><div class="cov-label">用药侧 未判定</div>
-          <div class="cov-value">${drugCov.undetermined_prescriptions ?? 0}</div></div>
+          <div class="cov-value">${esc(drugCov.undetermined_prescriptions ?? 0)}</div></div>
         <div class="cov"><div class="cov-label">线索</div>
-          <div class="cov-value">${esc(refs.length)}<small> / ${coverage.total_lines ?? 0} 条明细</small></div></div>
+          <div class="cov-value">${esc(refs.length)}<small> / ${esc(coverage.total_lines ?? 0)} 条明细</small></div></div>
       </div>
 
       ${conflicts.length ? `<div class="conflict-list">
@@ -215,7 +215,7 @@ function clueCard(ref) {
         <dt>规则编号</dt><dd class="mono">${esc(ref.rule_id || '—')}</dd>
         <dt>出处</dt><dd>${esc(ref.source_ref || '—')}</dd>
         <dt>版本三元组</dt><dd class="mono">${esc(ref.version_triple || '—')}</dd>
-        <dt>置信度</dt><dd>${ref.confidence ?? '—'}</dd>
+        <dt>置信度</dt><dd>${esc(ref.confidence ?? '—')}</dd>
       </dl>
       ${ref.undetermined_reason ? `<div class="helper">未判定原因：${esc(ref.undetermined_reason)}</div>` : ''}
       <div class="clue-foot">

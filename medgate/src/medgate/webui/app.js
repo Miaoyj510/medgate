@@ -12,7 +12,7 @@ import { renderEvaluation } from './views/evaluation.js';
  * 注意：这组令牌是公开的，因此演示环境只能用于展示，**不得用于真实签核**。
  */
 export const DEMO_ACCOUNTS = [
-  { actor: '李医保', role: '医保办审核员', token: 'demo-token-li-yibao', note: '费用侧' },
+  { actor: '李医保', role: '医保办审核员', token: 'demo-token-li-yibao-01', note: '费用侧' },
   { actor: '张药师', role: '临床药师', token: 'demo-token-zhang-yaoshi', note: '用药侧' },
   { actor: '王维护', role: '规则维护岗', token: 'demo-token-wang-weihu', note: '规则台账' },
   { actor: '赵医保', role: '医保办审核员', token: 'demo-token-zhao-yibao', note: '复议回避' },

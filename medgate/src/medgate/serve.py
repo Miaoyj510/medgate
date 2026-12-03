@@ -226,6 +226,37 @@ def resolve_listen(*, host: str | None = None, port: int | None = None) -> tuple
     return resolved_host, resolved_port
 
 
+def _cgroup_cpu_quota() -> float | None:
+    """容器里 cgroup 给的 CPU 配额（核数）；读不到返回 None。
+
+    R12-S-28'：此前只看 `sched_getaffinity`（CPU 亲和度掩码），
+    而 docker `--cpus=1` 走的是 **cfs quota**（不改亲和度掩码）——
+    于是 `--cpus=1` 的容器里仍然按**宿主核数**起进程，OOM 风险照旧。
+    cgroup v2 的 `/sys/fs/cgroup/cpu.max` 形如 "100000 100000"（quota period）；
+    cgroup v1 是 `cpu.cfs_quota_us` / `cpu.cfs_period_us` 两个文件。
+    """
+    import pathlib
+
+    try:
+        v2 = pathlib.Path("/sys/fs/cgroup/cpu.max")
+        if v2.exists():
+            parts = v2.read_text(encoding="utf-8").split()
+            if len(parts) == 2 and parts[0] != "max":
+                quota, period = float(parts[0]), float(parts[1])
+                if period > 0:
+                    return quota / period
+        quota_v1 = pathlib.Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+        period_v1 = pathlib.Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+        if quota_v1.exists() and period_v1.exists():
+            quota = float(quota_v1.read_text(encoding="utf-8").strip())
+            period = float(period_v1.read_text(encoding="utf-8").strip())
+            if quota > 0 and period > 0:
+                return quota / period
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def resolve_workers() -> int:
     """worker 数：`MEDGATE_WORKERS`，0 表示按 (2×CPU+1) 自动。"""
     raw = os.environ.get("MEDGATE_WORKERS", "1")
@@ -242,6 +273,11 @@ def resolve_workers() -> int:
             usable = len(os.sched_getaffinity(0))
         except AttributeError:      # Windows / 老内核
             usable = os.cpu_count() or 2
+        # cgroup 配额（cfs quota）**不改亲和度掩码**，`--cpus=1` 的容器里
+        # sched_getaffinity 仍报宿主核数 —— 必须单独读配额再取小值（R12-S-28'）。
+        quota = _cgroup_cpu_quota()
+        if quota and quota > 0:
+            usable = min(usable, max(1, int(quota)))
         workers = usable * 2 + 1
     return workers
 

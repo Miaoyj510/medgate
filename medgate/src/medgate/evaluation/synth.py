@@ -359,6 +359,19 @@ def _priced_entries_with_unit(session: Session) -> dict[int, tuple[Any, str]]:
     return out
 
 
+def _case_day(case: dict[str, Any]):
+    """病例的就诊日期（用于按生效版本过滤说明书）。解析不了返回 None。"""
+    from datetime import date as _date
+
+    raw = str(case.get("service_date") or "").strip()
+    if not raw:
+        return None
+    try:
+        return _date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
 def _expected_advisory_count(session: Session, case: dict[str, Any]) -> int:
     """该病例按**说明书数据**应产生的提示类线索数（有黑框警告的处方数）。
 
@@ -375,11 +388,21 @@ def _expected_advisory_count(session: Session, case: dict[str, Any]) -> int:
     names.discard("")
     if not names:
         return 0
-    count = 0
+    # **按生效版本去重**（R12-S-10''）：同名通用名的说明书可能有多条版本，
+    # 逐条累加会把上限抬高 —— 判定侧只按就诊日取**一个生效版本**，
+    # 金标口径必须与判定侧同口径，否则上限形同虚设。
+    from ..common.time import valid_at
+
+    day = _case_day(case)
+    by_name: dict[str, bool] = {}
     for label in session.scalars(select(DrugLabel)).all():
-        if (label.boxed_warning or "").strip() and label.generic_name in names:
-            count += 1
-    return count
+        if label.generic_name not in names:
+            continue
+        if day is not None and not valid_at(day, label.effective_from, label.effective_to):
+            continue
+        has_warning = bool((label.boxed_warning or "").strip())
+        by_name[label.generic_name] = by_name.get(label.generic_name, False) or has_warning
+    return sum(1 for flag in by_name.values() if flag)
 
 
 def _other_element(index, required: list[str]) -> str | None:

@@ -17,7 +17,7 @@ from medgate import config, db
 
 SEED_DIR = Path(__file__).resolve().parent.parent / "seed"
 COST_ACTOR = "李医保"
-COST_TOKEN = "fr11-token-li-yibao"
+COST_TOKEN = "fr11-token-li-yibao-01"
 DRUG_ACTOR = "张药师"
 DRUG_TOKEN = "fr11-token-zhang-yaoshi"
 
@@ -90,7 +90,7 @@ def _publish(session, rule_code, *, scope_type="global", scope_value=None):
         confirm(session, candidate, reviewer=f"{role}·王", role=role, note="核对原文无误")
     session.flush()
     return release_rule(session, rule_code=rule_code, scope_type=scope_type,
-                        scope_value=scope_value, released_by="规则维护岗")
+                        scope_value=scope_value, released_by="王维护")
 
 
 def _case(case_id="FR11-1", *, price=0.50, diagnoses=None, lines=None):
@@ -113,17 +113,31 @@ def _case(case_id="FR11-1", *, price=0.50, diagnoses=None, lines=None):
 # =====================================================================
 
 def test_r11z1_ledger_clue_survives_at_case_level(seeded):
-    """Z-1：发布属地增补规则 → 案件级线索集里要有它（quote 非空、依据完整）。"""
+    """Z-1：发布属地增补规则 → 案件级线索集里要有它（quote 非空、依据完整）。
+
+    **价格取 0.35**（R12-S-1''）：此前取 0.50，同时违反目录标准 0.42 与台账 0.30 ——
+    内置线索 + bind 改写路径就能满足全部断言，用例**没有判别力**
+    （把 `PublishedRule` 的原文字段传参删掉，用例仍绿）。
+    0.35 只违反台账 0.30，必须由台账线索才能覆盖。
+    """
     from medgate.orchestration import run_case
+    from medgate.models import RuleCandidate
+    from sqlalchemy import select as _select
 
     with db.session_scope() as s:
         assert _publish(s, "COST-LIMIT-LOCAL-001")["ok"] is True
-        result = run_case(_case(), session=s)
+        candidate = s.scalars(
+            _select(RuleCandidate).where(
+                RuleCandidate.rule_code == "COST-LIMIT-LOCAL-001")
+        ).one()
+        result = run_case(_case(price=0.35), session=s)
         limit = [c for c in result.clues if c["category"] == "限价不符"]
         assert limit, f"案件级线索集里没有限价不符：{result.clues}"
         clue = limit[0]
         assert clue["rule_code"] == "COST-LIMIT-LOCAL-001", clue
         assert clue["quote"], "台账线索的 quote 不能为空（空会被 HB-4 丢弃）"
+        # 依据文本必须与**候选的原条款文本逐字相同**（R12-S-1''：断言字段本身）
+        assert candidate.source_clause_text in clue["quote"], clue["quote"]
         assert clue["source_ref"], "台账线索必须带出处"
         assert clue["version_triple"]
         assert result.dropped_clues == 0, result.dropped_clues

@@ -66,6 +66,9 @@ class PublishedRule:
     source_clause_text: str | None = None
     rule_name: str | None = None
     source_ref: str | None = None
+    # DSL 解析失败的原因（R12-S-6'）：已发布但 DSL 不可求值 = 台账"无法核验却显示已核验"。
+    # 解析失败时 dsl=None 且 dsl_error 非空 → 判定层**不采用**这条规则并留痕。
+    dsl_error: str | None = None
 
     def matches_codes(self, codes: Any) -> bool:
         """该规则的锚点是否覆盖本行编码。无锚点 = 适用于全部。"""
@@ -131,11 +134,15 @@ def published_rules(
         candidate = entry["candidate"]
         scope_type = release.scope_type or "global"
         dsl: Dsl | None = None
+        dsl_error: str | None = None
         if candidate.dsl_json:
             try:
                 dsl = Dsl.from_dict(json.loads(candidate.dsl_json))
-            except (ValueError, TypeError, KeyError):
+            except (ValueError, TypeError, KeyError) as exc:
+                # 坏 DSL 静默失效 = "已发布却求值不了"（R12-S-6'）。
+                # 现在把失败原因带出来，判定层据此不采用并登记未解析。
                 dsl = None
+                dsl_error = f"DSL 无法解析：{exc}"
         official = resolve_rule_code(session, candidate.rule_code, day)
         out.append(PublishedRule(
             rule_code=candidate.rule_code,
@@ -155,6 +162,7 @@ def published_rules(
             source_clause_text=candidate.source_clause_text,
             rule_name=candidate.rule_name,
             source_ref=candidate.source_ref,
+            dsl_error=dsl_error,
         ))
     return out
 
@@ -232,6 +240,11 @@ def resolve_for_check(
             candidates=tuple(f"{r.rule_code}::{r.namespace}" for r in group),
         )
     rule = group[0]
+    if rule.dsl_error:
+        # 已发布但 DSL 不可求值（R12-S-6'）：**不给规则**，
+        # 否则台账"看起来生效了"却从不参与判定，且零痕迹。
+        # 落回内置依据，同时把原因说清楚。
+        return Resolution(reason=f"已发布规则的 {rule.dsl_error}，不予采用")
     return Resolution(
         rule_code=rule.rule_code,
         namespace=rule.namespace,
@@ -454,6 +467,23 @@ def bind_clues(
         if res.official_no:
             clue["rule_official_no"] = res.official_no
         clue["rule_binding"] = "台账发布"
+        # 依据文本必须与**所挂规则同源**（R12-S-2''）：
+        # 双违反场景（内置 0.42 + 台账 0.30）此前只换规则号，
+        # quote 还停在"目录支付标准 0.4200"，与 0.30 的台账条款不同源 ——
+        # 文档里"依据是台账规则号与原条款文本"在此场景不实。
+        # 现在把台账原文并进 quote（原文逐字保留），并单列到 detail。
+        ledger_text = (rule.source_clause_text or "").strip()
+        current_quote = (clue.get("quote") or "").strip()
+        if ledger_text and ledger_text != current_quote:
+            clue["quote"] = (
+                f"{current_quote}；【台账 {rule.rule_code} 依据】{ledger_text}"
+                if current_quote else ledger_text
+            )
+            clue["detail"] = {
+                **(clue.get("detail") or {}),
+                "ledger_clause_text": ledger_text,
+                "ledger_rule_code": rule.rule_code,
+            }
         summary.resolved[family] = {
             "rule_code": res.rule_code,
             "namespace": res.namespace,

@@ -28,6 +28,7 @@ from ..catalog.query import MATCH_CANDIDATE, MATCH_EXACT, PURPOSE_EXISTENCE, que
 from ..models.coding import CODE_SYSTEMS
 from ..catalog.version import VersionKey, assert_resolved, canonical_region_codes
 from ..coding.review import code_system_of, review_lines
+from ..elements import case_elements
 from ..rules.resolver import (
     LedgerEvaluator,
     bind_clues,
@@ -67,6 +68,22 @@ from .scope import (
     SCOPE_UNKNOWN,
     evaluate_scope,
 )
+
+# 明细类型（mapping_type）是**受控枚举**（PRD 9.4 数据假设 / R11-Q-6'）：
+# 值来自院内接口适配层，须先归一。R12-S-20'：此前只认英文字面值，
+# 'consumables' / '服务项目' / '耗材' / 'service' 全部回落成**药品行** ——
+# B-11（耗材走药品路径）的原后果复发：假「目录不符」+ 假跨闸门冲突。
+MAPPING_TYPE_ALIASES: dict[str, str] = {
+    "service_item": "service_item",
+    "service": "service_item",
+    "serviceitem": "service_item",
+    "服务项目": "service_item",
+    "医疗服务项目": "service_item",
+    "consumable": "consumable",
+    "consumables": "consumable",
+    "耗材": "consumable",
+    "医用耗材": "consumable",
+}
 
 
 @dataclass(frozen=True)
@@ -151,6 +168,7 @@ def run_cost_gate(
         # 服务项目、耗材、诊断类编码**不适用**药品目录与药品限价；
         # 仍按药品去查目录会把每一行服务项目都误报成"目录不符"。
         code_system = None
+        type_unknown = False
         mapped_code = coding_row.mapped_code if coding_row is not None else None
         if mapped_code:
             code_system = code_system_of(session, mapped_code,
@@ -180,8 +198,20 @@ def run_cost_gate(
         # 服务项目 / 耗材即使没有 M4 映射，也不能回落成药品行 ——
         # 此前回落成药品行 → 被查目录 → 报"目录不符"假违规，
         # 还被跨闸门冲突检测当成"处方里没有这个药"，逼双岗为不存在的冲突各签一次。
-        row_type = str(line.get("mapping_type") or "").strip().lower()
-        if row_type in ("service_item", "consumable"):
+        row_type_raw = str(line.get("mapping_type") or "").strip()
+        row_type = (MAPPING_TYPE_ALIASES.get(row_type_raw.lower())
+                    if row_type_raw else "")
+        mapping_type_unknown = (
+            row_type_raw if row_type_raw and not row_type else None
+        )
+        if mapping_type_unknown:
+            # 受控枚举外的取值 → **不可识别**（R12-S-20'）：
+            # 既不得回落成药品行（会出假「目录不符」+ 假跨闸门冲突），
+            # 也不得静默按药品放行 —— 出线索 + 治理待办，人工确认这一行是什么。
+            drug_like = False
+            system_unknown = False
+            type_unknown = True
+        elif row_type in ("service_item", "consumable"):
             drug_like = False
             system_unknown = False
         elif not mapped_code:
@@ -205,13 +235,39 @@ def run_cost_gate(
             drug_like = False
             system_unknown = True
 
+        # 本行的编码集合（台账锚点匹配用）：**要在台账求值之前算好**（R12-Z-4''）
+        codes = {c for c in (line.get("local_code"), line.get("code"), mapped_code) if c}
+
         # --- 目录（1.4）：未精确命中要出线索（R4-B7）---
         cat = query_catalog(session, name=name, spec=spec, purpose=PURPOSE_EXISTENCE,
                             version_key=version_key) if drug_like else None
         entry = cat.entries[0].entry if (cat is not None and cat.entries) else None
         catalog_ok = bool(cat is not None and cat.match_type == MATCH_EXACT
                           and entry is not None)
-        if system_unknown:
+        if type_unknown:
+            # 明细类型不可识别（R12-S-20'）→ 该行按哪套标准判都说不准，
+            # 出线索 + 进治理待办，**不得**静默按药品行放行。
+            catalog_ok = False
+            line_clues.append(_annotate({
+                "category": CATEGORY_INFO_MISSING,
+                "rule_code": RULE_INFO,
+                "quote": (
+                    f"明细类型 mapping_type={mapping_type_unknown!r} 不在受控枚举内"
+                    "（service_item / consumable），无法判断该行适用哪套判定标准"
+                ),
+                "source_ref": "case_input（院内接口适配层）",
+                "version_triple": version_key.version_triple,
+                "confidence": 0.9,
+                "undetermined_reason": (
+                    "明细类型取值不在受控枚举内，需由院内接口适配层归一"
+                ),
+                "detail": {
+                    "mapping_type": mapping_type_unknown,
+                    "known_values": sorted(set(MAPPING_TYPE_ALIASES.values())),
+                },
+            }, line_ref))
+            line_reasons.append("明细类型不可识别，无法判断适用的判定标准")
+        elif system_unknown:
             # 编码体系不可识别：该行无法判定适用哪套标准 →
             # 出线索、计入未判定，**不得**当成"非药品行"免检放行（R10-B5）。
             catalog_ok = False
@@ -299,6 +355,20 @@ def run_cost_gate(
         elif entry is not None:
             scope_state = SCOPE_NOT_RESTRICTED if drug_like else "not_applicable"
 
+        # --- 台账**新增**限定：条目本身没有内置限定，但台账里发布了 COST-SCOPE 规则 ---
+        # （R12-Z-4''）此前 facts["scope.elements"] / facts["scope.resolved"] 只在
+        # `entry.restriction_text` 非空时才填 → 条目原无限定时 resolved=False →
+        # `_ledger_says_violation` 恒返回 None → 台账 SCOPE 规则**永不可达**。
+        # 「台账新增支付限定」是台账机制的核心价值（FR-RULE-01/02"参与判定"），
+        # 这一整类场景此前**静默失效**，连"线索被丢弃"的痕迹都没有。
+        # 现在：行上解析到 COST-SCOPE 族台账规则且条目无内置限定时，
+        # 独立跑一次病例要素解析，把事实喂给台账 DSL。
+        if drug_like and entry is not None and not scope_elements:
+            scope_res = ledger.resolve("COST-SCOPE", line_ref, codes)
+            if scope_res.rule is not None and scope_res.rule.dsl is not None:
+                case_el = case_elements(session, diagnoses, version_key.service_date)
+                scope_elements = tuple(case_el.codes)
+
         # --- 限价（1.7）：药品才有限价；服务项目/耗材不适用 ---
         price_state = PRICE_UNKNOWN if drug_like else "not_applicable"
         if entry is not None and drug_like:
@@ -344,7 +414,6 @@ def run_cost_gate(
         # 要素不可解析时是**未判定**而不是"不满足"（CR-1，R11-Z-2）。
         facts["scope.resolved"] = bool(scope_elements)
         facts_by_ref[line_ref] = facts
-        codes = {c for c in (line.get("local_code"), line.get("code"), mapped_code) if c}
         codes_by_ref[line_ref] = codes
         for family in ("COST-LIMIT", "COST-SCOPE"):
             for hit in ledger.hits_for_line(family, line_ref, facts, codes):
@@ -357,6 +426,10 @@ def run_cost_gate(
                     "category": category,
                     "rule_code": hit.rule_code,
                     "rule_namespace": hit.namespace,
+                    # 台账号统一放**顶层**（R12-S-7''）：此前台账自产线索放
+                    # detail.official_no、bind_clues 改写的放顶层 rule_official_no，
+                    # 消费方（看板 / 证据包 / 前端）要查两个位置。
+                    "rule_official_no": hit.official_no,
                     "rule_binding": "台账发布",
                     "quote": hit.quote,
                     "source_ref": hit.source_ref,

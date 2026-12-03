@@ -28,7 +28,7 @@ SEED_DIR = Path(__file__).resolve().parent.parent / "seed"
 WEBUI_DIR = Path(__file__).resolve().parent.parent / "src" / "medgate" / "webui"
 
 COST_ACTOR = "李医保"
-COST_TOKEN = "d24-token-li-yibao"
+COST_TOKEN = "d24-token-li-yibao-01"
 DRUG_ACTOR = "张药师"
 DRUG_TOKEN = "d24-token-zhang-yaoshi"
 REVIEW_ACTOR = "赵医保"

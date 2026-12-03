@@ -375,7 +375,7 @@ def _hdr(actor: str = "李医保") -> dict[str, str]:
     """接口凭据（R11-Z-10：写端点必须带身份）。"""
     from urllib.parse import quote
 
-    return {"X-Actor": quote(actor), "X-Token": "fr19-token-li-yibao"}
+    return {"X-Actor": quote(actor), "X-Token": "fr19-token-li-yibao-01"}
 
 
 @pytest.fixture()
@@ -389,7 +389,7 @@ def client(session):
     # 写端点现在必须带凭据（R11-Z-10）
     with db.session_scope() as s:
         register_signer(s, "李医保", "医保办审核员")
-        register_credential(s, "李医保", "fr19-token-li-yibao")
+        register_credential(s, "李医保", "fr19-token-li-yibao-01")
         s.commit()
 
     with TestClient(create_app()) as test_client:

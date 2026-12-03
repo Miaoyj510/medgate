@@ -75,7 +75,11 @@ class PrescriptionReviewIn(VersionKeyIn):
 class CaseIn(VersionKeyIn):
     model_config = ConfigDict(extra="allow")
 
-    case_id: str
+    case_id: str = Field(
+        ...,
+        description="案件号（不得含路径分隔符等 URL 敏感字符）",
+        pattern=r"^[A-Za-z0-9_.\-]{1,64}$",
+    )
     lines: list[dict[str, Any]] = Field(default_factory=list)
     prescriptions: list[dict[str, Any]] = Field(default_factory=list)
     allergies: list[str] | None = None
@@ -361,6 +365,7 @@ def create_app() -> FastAPI:
 
     @app.post("/review/fee")
     def review_fee(payload: FeeReviewIn, response: Response,
+                   identity: dict = Depends(resolve_actor),
                    session: Session = Depends(get_session)):
         from .cost import run_cost_gate
 
@@ -391,6 +396,7 @@ def create_app() -> FastAPI:
     @app.post("/review/prescriptions")
     def review_prescriptions_endpoint(
         payload: PrescriptionReviewIn, response: Response,
+        identity: dict = Depends(resolve_actor),
         session: Session = Depends(get_session),
     ):
         from .drugs import review_prescriptions
@@ -563,7 +569,13 @@ def create_app() -> FastAPI:
         return status
 
     @app.get("/cases/{case_id}/audit")
-    def get_case_audit(case_id: str, session: Session = Depends(get_session)):
+    def get_case_audit(case_id: str, identity: dict = Depends(resolve_actor),
+                       session: Session = Depends(get_session)):
+        """审计轨迹（谁签核、谁阻断、谁申诉）—— **与 detail 同级，凭证必填**。
+
+        R12-Z-5''：此前 audit 与 notifications 不挂凭据，而 detail 挂 ——
+        同一案件的两种口径，攻击者枚举 case_id 就能读走全部操作留痕。
+        """
         from .orchestration.signoff import audit_trail
 
         return {"case_id": case_id, "events": audit_trail(session, case_id)}
@@ -734,7 +746,8 @@ def create_app() -> FastAPI:
         }
 
     @app.get("/rules/candidates")
-    def rules_candidates(session: Session = Depends(get_session)):
+    def rules_candidates(identity: dict = Depends(resolve_actor),
+                         session: Session = Depends(get_session)):
         """待人工确认的候选规则（FR-RULE-02 / PRD 9.5 S8）。
 
         演示工作台靠它把「候选 → 三方确认 → 发布 → 参与判定」这条治理链
@@ -864,7 +877,8 @@ def create_app() -> FastAPI:
     # ---------- 影子运行 / 看板 / 回放（R10-S9：这些能力此前"到库为止"）----------
 
     @app.get("/rules/board")
-    def rules_board(session: Session = Depends(get_session)):
+    def rules_board(identity: dict = Depends(resolve_actor),
+                    session: Session = Depends(get_session)):
         """规则迭代看板（FR-APPEAL-05）。"""
         from .rules import rule_iteration_board
 
@@ -872,6 +886,7 @@ def create_app() -> FastAPI:
 
     @app.get("/rules/false-positives")
     def rules_false_positives(threshold: float = 0.3, min_samples: int = 3,
+                              identity: dict = Depends(resolve_actor),
                               session: Session = Depends(get_session)):
         """疑似误报规则清单（FR-RULE-06）。"""
         from .rules import suspected_false_positives
@@ -923,15 +938,17 @@ def create_app() -> FastAPI:
         return run_shadow(session, raw, case_id=case_id)
 
     @app.get("/shadow/summary")
-    def shadow_summary_endpoint(session: Session = Depends(get_session)):
+    def shadow_summary_endpoint(identity: dict = Depends(resolve_actor),
+                                session: Session = Depends(get_session)):
         """影子运行汇总（命中分布与差异统计）。"""
         from .evaluation import shadow_summary
 
         return shadow_summary(session)
 
     @app.get("/cases/{case_id}/notifications")
-    def case_notifications(case_id: str, session: Session = Depends(get_session)):
-        """某案件的通知清单（FR-GATE-02 双向提醒）。"""
+    def case_notifications(case_id: str, identity: dict = Depends(resolve_actor),
+                           session: Session = Depends(get_session)):
+        """某案件的通知清单（FR-GATE-02 双向提醒）—— 案件敏感面，凭证必填（R12-Z-5''）。"""
         from .orchestration.signoff import notifications_for
 
         return {"case_id": case_id, "notifications": notifications_for(session, case_id)}
@@ -945,14 +962,16 @@ def create_app() -> FastAPI:
         return replay_case(session, case_id)
 
     @app.post("/evaluation/offline")
-    def evaluation_offline(session: Session = Depends(get_session)):
+    def evaluation_offline(identity: dict = Depends(resolve_actor),
+                           session: Session = Depends(get_session)):
         from .evaluation import build_evaluation_set, run_offline_evaluation
 
         samples = build_evaluation_set(session)
         return run_offline_evaluation(session, samples)
 
     @app.post("/evaluation/adversarial")
-    def evaluation_adversarial(payload: CaseIn):
+    def evaluation_adversarial(payload: CaseIn,
+                               identity: dict = Depends(resolve_actor)):
         from pathlib import Path as _Path
 
         from .evaluation import run_adversarial_suite
@@ -979,6 +998,30 @@ def create_app() -> FastAPI:
         @app.get("/", include_in_schema=False)
         def console_root():
             return RedirectResponse("/console/")
+
+    # **CSP 头**（R12-S-24'）：此前 /console/ 的响应**没有**
+    # content-security-policy —— 前端页面能被注入的 `<script>` 直接执行。
+    # 演示工作台是零构建的静态页，不需要 unsafe-eval；
+    # 样式用了内联 style 属性（布局用），故 style-src 放宽到 'unsafe-inline'，
+    # 但 **script-src 严格禁止 inline** —— 前端所有脚本都是外链 ES module。
+    @app.middleware("http")
+    async def _content_security_policy(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/console"):
+            response.headers.setdefault(
+                "content-security-policy",
+                "default-src 'self'; "
+                "script-src 'self'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; "
+                "font-src 'self'; "
+                "connect-src 'self'; "
+                "object-src 'none'; "
+                "base-uri 'none'; "
+                "form-action 'self'; "
+                "frame-ancestors 'none'",
+            )
+        return response
 
     @app.exception_handler(Exception)
     async def unhandled(request: Request, exc: Exception):  # pragma: no cover

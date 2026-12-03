@@ -20,7 +20,7 @@ from medgate import config, db
 
 SEED_DIR = Path(__file__).resolve().parent.parent / "seed"
 
-COST_TOKEN = "fr10-token-li-yibao"
+COST_TOKEN = "fr10-token-li-yibao-01"
 DRUG_TOKEN = "fr10-token-zhang-yaoshi"
 REVIEW_TOKEN = "fr10-token-zhao-yibao"
 MAINTAINER_TOKEN = "fr10-token-wang-weihu"
@@ -66,6 +66,10 @@ def seeded_session():
             import_rule_batches(SEED_DIR / "rule_batch_sample.csv", s)
             import_rule_candidates(SEED_DIR / "rule_candidates_sample.csv", s)
             import_rule_codes(SEED_DIR / "rule_codes_sample.csv", s)
+            # 发布权在**库层**按资格表自查（R12-S-4''），发布人必须是登记过的自然人
+            from medgate.orchestration.signoff import register_signer
+
+            register_signer(s, "王维护", "规则维护岗")
             s.commit()
             yield s
     finally:
@@ -165,7 +169,7 @@ def _publish(session, rule_code):
     for role in required_confirmer_roles(candidate):
         confirm(session, candidate, reviewer=f"{role}·王", role=role, note="核对原文无误")
     session.flush()
-    return release_rule(session, rule_code=rule_code, released_by="规则维护岗")
+    return release_rule(session, rule_code=rule_code, released_by="王维护")
 
 
 def _candidate_model():
@@ -238,7 +242,7 @@ def test_r10b1_scope_filter_is_applied(seeded_session):
     session.flush()
     # 科室灰度：案件科室不明时**不得**套用
     release_rule(session, rule_code="COST-LIMIT-001", scope_type="dept",
-                 scope_value="心内科", released_by="规则维护岗")
+                 scope_value="心内科", released_by="王维护")
     assert production_rules(session) == {}
     assert production_rules(session, department="心内科")
 
@@ -758,16 +762,17 @@ def test_r10b13_blocked_case_is_still_recorded(api_client):
                "prescriptions": []}
     response = api_client.post("/cases", json=payload,
                                headers={"X-Actor": quote("李医保"),
-                                        "X-Token": "fr10-token-li-yibao"})
+                                        "X-Token": "fr10-token-li-yibao-01"})
     assert response.status_code == 409
     detail = response.json()["detail"]
     assert detail["code"] == "BLOCKED"
     assert detail["persist"]["committed"] is True
     stored = api_client.get("/cases/B13-1", headers={
-        "X-Actor": quote("李医保"), "X-Token": "fr10-token-li-yibao"})
+        "X-Actor": quote("李医保"), "X-Token": "fr10-token-li-yibao-01"})
     assert stored.status_code == 200
     assert stored.json()["status"] == "BLOCKED"
-    trail = api_client.get("/cases/B13-1/audit").json()
+    trail = api_client.get("/cases/B13-1/audit", headers={
+        "X-Actor": quote("李医保"), "X-Token": "fr10-token-li-yibao-01"}).json()
     assert trail["events"], "阻断件也必须有审计留痕"
 
 

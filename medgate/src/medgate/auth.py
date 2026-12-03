@@ -107,9 +107,17 @@ def register_credential(
     effective_from: date | None = None,
     effective_to: date | None = None,
 ) -> dict[str, Any]:
-    """给账户登记一枚令牌（同名账户可有多枚，便于轮换）。"""
+    """给账户登记一枚令牌（同名账户可有多枚，便于轮换）。
+
+    **长度校验在库层**（R12-S-9''）：此前只有 CLI 的 `_cmd_register_credential`
+    检查长度，库层 `register_credential` 不检查 —— 于是短令牌（可被字典秒级还原）
+    照样能登记成功，CLI 的红线形同虚设。现在库层自己把关。
+    """
     if not actor or not token:
         return {"ok": False, "reason": "账户与令牌都不得为空"}
+    if len(token) < MIN_TOKEN_LENGTH:
+        return {"ok": False, "reason": (
+            f"令牌至少 {MIN_TOKEN_LENGTH} 个字符（短令牌可被字典秒级还原）")}
     token_hash = hash_token(token)
     exists = session.scalars(
         select(ApiCredential).where(ApiCredential.token_hash == token_hash)

@@ -47,6 +47,72 @@ def _snapshot() -> dict[str, list[str]]:
     return json.loads(SNAPSHOT.read_text(encoding="utf-8"))
 
 
+def test_snapshot_is_traceable_to_the_historical_models():
+    """结构快照必须与 1.15 时的**真实模型**一致（R12-S-16'）。
+
+    此前仓里的 `schema_snapshot_1_15.json` **没有任何自动核对** ——
+    文件被无声改写（少一列、删一张表）也照样绿，而这份快照正是
+    "老库"的唯一来源：改错了，迁移用例就失去意义。
+
+    现在从 git 历史（fd81d6a = 1.15 的真实提交）导出当时的 models，
+    在**子进程**里导入并逐表逐列比对。没有 git / 取不到历史提交时跳过，
+    并说明原因（不做假绿）。
+    """
+    import io as _io
+    import shutil
+    import subprocess
+    import tarfile
+    import tempfile
+
+    git = shutil.which("git")
+    if not git:
+        pytest.skip("本机没有 git，跳过结构快照的溯源核对")
+    repo = Path(__file__).resolve().parents[2]
+    archive = subprocess.run(
+        [git, "archive", "--format=tar", "fd81d6a", "medgate/src"],
+        cwd=repo, capture_output=True,
+    )
+    if archive.returncode != 0:
+        pytest.skip(
+            "取不到 1.15 的历史源码（可能仓库是浅克隆）："
+            + archive.stderr.decode("utf-8", "replace")[:120]
+        )
+    with tempfile.TemporaryDirectory() as tmp:
+        with tarfile.open(fileobj=_io.BytesIO(archive.stdout)) as tar:
+            try:
+                tar.extractall(tmp, filter="data")
+            except TypeError:      # 老版本 Python 没有 filter 参数
+                tar.extractall(tmp)
+        src = str(Path(tmp) / "medgate" / "src")
+        code = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {src!r})\n"
+            "from medgate.models import Base\n"
+            "print(json.dumps({t.name: sorted(c.name for c in t.columns) "
+            "for t in Base.metadata.tables.values()}, ensure_ascii=False))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+        )
+        if proc.returncode != 0:
+            pytest.skip("1.15 的模型导入失败，跳过溯源核对：" + proc.stderr[-200:])
+        historical = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    snapshot = _snapshot()
+    assert set(snapshot) == set(historical), (
+        "结构快照与 1.15 的真实模型对不上："
+        f"多出 {sorted(set(snapshot) - set(historical))}，"
+        f"缺少 {sorted(set(historical) - set(snapshot))}"
+    )
+    for table, columns in snapshot.items():
+        assert sorted(columns) == sorted(historical[table]), (
+            f"表 {table} 的列与 1.15 的真实模型对不上："
+            f"多出 {sorted(set(columns) - set(historical[table]))}，"
+            f"缺少 {sorted(set(historical[table]) - set(columns))}"
+        )
+
+
 def _create_old_schema(engine, snapshot: dict[str, list[str]]) -> None:
     """按 1.15 快照建表（列名取自快照，类型取自当前模型，列一律可空）。"""
     with engine.begin() as conn:

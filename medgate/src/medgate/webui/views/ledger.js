@@ -138,7 +138,7 @@ export async function renderLedger(main) {
               <td class="num">${esc(r.appeals || 0)}</td>
               <td class="num">${esc(r.appeals_withdrawn || 0)}</td>
               <td class="num">${esc(r.appeals_upheld || 0)}</td>
-              <td class="num">${r.reject_rate ?? '—'}</td>
+              <td class="num">${esc(r.reject_rate ?? '—')}</td>
               <td>${r.suspected_false_positive ? '<span class="chip chip-advisory">疑似误报</span>' : '<span class="chip chip-ok">正常</span>'}</td>
             </tr>`).join('')}
           </tbody>

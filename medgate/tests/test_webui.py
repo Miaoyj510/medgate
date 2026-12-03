@@ -23,7 +23,9 @@ SEED_DIR = Path(__file__).resolve().parent.parent / "seed"
 WEBUI_DIR = Path(__file__).resolve().parent.parent / "src" / "medgate" / "webui"
 
 COST_ACTOR = "李医保"
-COST_TOKEN = "webui-token-li-yibao"
+COST_TOKEN = "webui-token-li-yibao-01"
+# 规则维护岗（发布权归属；R12-S-4''：库层自查发布权，发布人须在资格表登记）
+KEEPER_ACTOR = "王维护"
 
 
 @pytest.fixture()
@@ -68,6 +70,7 @@ def client(monkeypatch):
         import_rule_candidates(SEED_DIR / "rule_candidates_sample.csv", s)
         import_rule_codes(SEED_DIR / "rule_codes_sample.csv", s)
         register_signer(s, COST_ACTOR, "医保办审核员")
+        register_signer(s, KEEPER_ACTOR, "规则维护岗")
         register_credential(s, COST_ACTOR, COST_TOKEN)
         s.commit()
     with TestClient(create_app()) as test_client:
@@ -207,7 +210,7 @@ def test_production_rules_carry_release_id(client):
             confirm(session, candidate, reviewer=f"{role}·王", role=role, note="ok")
         session.flush()
         result = release_rule(session, rule_code="COST-LIMIT-001",
-                              released_by="规则维护岗")
+                              released_by=KEEPER_ACTOR)
         assert result["ok"] is True, result
 
     listed = client.get("/rules/production", headers=_headers()).json()

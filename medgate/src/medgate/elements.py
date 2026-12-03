@@ -23,6 +23,7 @@ PRD 9.4 禁止的是"闸门二读目录""闸门一读说明书"，共用一份�
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -49,16 +50,28 @@ def norm_with_map(text: str | None) -> tuple[str, list[int]]:
 
     语气判定要在**原文**上找标记（「2 型糖尿病」这种词内带空格的写法，
     归一后位置对不上原文），所以归一时把位置映射一起带出来（R11-Z-3）。
+
+    **必须逐字枚举原文**（R12-Z-1''）：此前是
+    `for index, ch in enumerate(halfwidth(text))` —— `halfwidth()` 会**删掉空白**
+    （长度变了），拿它的下标去索引**含空白的原文**，从第一个空格起整体左偏。
+    真实病历里「2 型糖尿病」「冠心病 PCI 术后」这类带空格的写法极常见，
+    后果是语气窗口错位 → 否定漏判（放行向，最坏方向）。
     """
     if not text:
         return "", []
     out: list[str] = []
     positions: list[int] = []
-    for index, ch in enumerate(halfwidth(str(text))):
-        if _NOISE.match(ch):
+    for index, ch in enumerate(str(text)):
+        if ch.isspace():
             continue
-        out.append(ch.lower())
-        positions.append(index)
+        expanded = unicodedata.normalize("NFKC", ch)
+        if _NOISE.match(expanded):
+            continue
+        # NFKC 可能把一个字符展开成多个（如 ㍿ → 株式会社）：
+        # 展开后的字符都指向**同一个原文下标**。
+        for piece in expanded:
+            out.append(piece.lower())
+            positions.append(index)
     return "".join(out), positions
 
 
@@ -195,11 +208,17 @@ class ElementHit:
     state: str = "confirmed"      # confirmed / negated / suspected
 
 
-def _marker_before(text: str, start: int) -> str:
+def _marker_before(text: str, start: int, floor: int = 0) -> str:
     """命中起点之前的窗口文本（用于找否定/疑似标记）。
 
     **遇到并列分隔符即截断**（R11-Z-3）：「无高血压，2型糖尿病」里
     2 型糖尿病之前的窗口是「，」之后的部分（空）→ 不会串到上一条诊断的「无」。
+
+    `floor` = **上一个命中的结束位置**（R12-Z-1''）：语气标记属于它直接修饰的
+    那个要素，不该越过上一个要素去串味。此前窗口只看**字符数**，
+    于是 `无房颤 2型糖尿病` 里的「无」会飘到 2 型糖尿病上 ——
+    串不串味取决于要素名字的**长度**（"无高血压 " 恰好 5 字、"无房颤 " 只有 4 字），
+    这与评审实测到的"5/7 形状错"同族。
     """
     limit = max(0, start - _MARKER_WINDOW)
     segment_start = limit
@@ -207,7 +226,7 @@ def _marker_before(text: str, start: int) -> str:
         if _SEGMENT_BREAK.match(text[i]):
             segment_start = i + 1
             break
-    return text[segment_start:start]
+    return text[max(segment_start, floor):start]
 
 
 def _marker_after(text: str, end: int) -> str:
@@ -250,26 +269,40 @@ def match_elements_detailed(
                 found.append((start, start + len(needle), element.code, element))
                 start = normalized.find(needle, start + 1)
     found.sort(key=lambda x: (-(x[1] - x[0]), x[2]))
+    # ---- 第一遍：按"最长匹配 + 占用"定下真正采用的命中 ----
     taken: list[tuple[int, int]] = []
-    seen_codes: set[str] = set()
+    accepted: list[tuple[int, int, ScopeElement]] = []
     for start, end, _code, element in found:
         if any(not (end <= s or start >= e) for s, e in taken):
             continue
         taken.append((start, end))
-        if element.code in seen_codes:
-            continue
-        seen_codes.add(element.code)
         # 标记窗口在**原文**上取（归一位置 → 原文下标）
         o_start = positions[start]
         o_end = positions[end - 1] + 1
-        before = _marker_before(original, o_start)
+        accepted.append((o_start, o_end, element))
+
+    # ---- 第二遍：按**文本顺序**判定语气 ----
+    # 命中是按"长度降序"筛出来的，处理顺序 ≠ 文本顺序；
+    # 语气窗口的下界必须是**文本顺序里前一个命中的结束位置**，
+    # 否则「无房颤 2型糖尿病」里的「无」会飘到 2 型糖尿病上（R12-Z-1''）。
+    accepted.sort(key=lambda item: item[0])
+    prev_end = 0
+    for o_start, o_end, element in accepted:
+        before = _marker_before(original, o_start, floor=prev_end)
         after = _marker_after(original, o_end)
+        prev_end = o_end
         state = "confirmed"
         if (any(marker in before for marker in _SUSPICION_MARKERS)
                 or any(marker in after for marker in _SUSPICION_MARKERS)):
             state = "suspected"
         elif any(marker in before for marker in _NEGATION_MARKERS):
             state = "negated"
+        # **同一要素的多次命中都要收进 per_code**（R12-Z-2''）：
+        # 此前有 `seen_codes` 提前 continue，同一要素只保留第一次命中 →
+        # 「无2型糖尿病，2型糖尿病」整串判 negated（否定赢），
+        # 反序「2型糖尿病，无2型糖尿病」判 confirmed ——
+        # **结论取决于书写顺序**，而注释白纸黑字写着矛盾要判 suspected。
+        # 去掉那行 continue 后，下面的矛盾聚合分支才真正可达。
         per_code.setdefault(element.code, set()).add(state)
         if element.code not in order:
             order.append(element.code)
@@ -341,6 +374,47 @@ class CaseElements:
             "negated_codes": sorted(self.negated_codes),
             "suspected_codes": sorted(self.suspected_codes),
         }
+
+
+def negated_required(
+    index: ElementIndex, case: CaseElements, required_codes: set[str]
+) -> list[str]:
+    """required 中被病例**明确否认**的要素（含祖先方向的否定）。
+
+    「无糖尿病」（父要素 E-DM-DM）在临床上蕴含「无2型糖尿病」——
+    否定要**向下**覆盖子要素（R12-S-8''）。此前只做交集，
+    「无糖尿病」挡不住「限用于2型糖尿病患者」→ 走"要素缺失→未判定"，
+    白白把一个确定结论降级。
+    """
+    out: list[str] = []
+    negated = set(case.negated_codes)
+    for code in sorted(required_codes):
+        chain = {code} | set(index.ancestors(code))
+        if chain & negated:
+            out.append(code)
+    return out
+
+
+def contradicted_required(
+    index: ElementIndex, case: CaseElements, required_codes: set[str]
+) -> list[str]:
+    """required 中**既被确认又被明确否认**的要素（矛盾记载）。
+
+    「病史：无糖尿病」+「现病史：2型糖尿病」是矛盾记载
+    （模板残留或录入错误）。按 CR-1「不确定取更不出结论的一侧」
+    必须判**未判定**进人工 —— 此前费用侧单边判"确定不符"（甚至零线索），
+    用药侧单边判"确定命中"，**两闸对同一份病历结论相反**（R12-Z-3''）。
+    """
+    out: list[str] = []
+    negated = set(case.negated_codes)
+    confirmed = set(case.codes)
+    for code in sorted(required_codes):
+        chain = {code} | set(index.ancestors(code))
+        if not (chain & negated):
+            continue
+        if code in confirmed:
+            out.append(code)
+    return out
 
 
 def case_elements(

@@ -43,7 +43,7 @@ REVIEW_ACTOR = "赵医保"
 OUTSIDER_ACTOR = "王临时"
 
 # 接口凭据（R10-B7①）：身份必须有凭据，不再只凭 X-Actor 明文头
-COST_TOKEN = "test-token-li-yibao"
+COST_TOKEN = "test-token-li-yibao-01"
 DRUG_TOKEN = "test-token-zhang-yaoshi"
 REVIEW_TOKEN = "test-token-zhao-yibao"
 OUTSIDER_TOKEN = "test-token-wang-linshi"
@@ -190,7 +190,7 @@ def test_review_fee_returns_clues(client):
     body = client.post("/review/fee", json={
         "region": case["region"], "service_date": case["service_date"],
         "lines": case["lines"], "diagnoses": case["diagnoses"],
-    }).json()
+    }, headers=_hdr(COST_ACTOR)).json()
     assert body["coverage"]["total_lines"] == 3
     assert body["clues"]
 
@@ -201,11 +201,11 @@ def test_review_prescriptions_distinguishes_missing_allergies(client):
         "region": case["region"], "service_date": case["service_date"],
         "prescriptions": case["prescriptions"][:1], "allergies": ["青霉素"],
         "diagnoses": case["diagnoses"],
-    }).json()
+    }, headers=_hdr(COST_ACTOR)).json()
     without = client.post("/review/prescriptions", json={
         "region": case["region"], "service_date": case["service_date"],
         "prescriptions": case["prescriptions"][:1], "diagnoses": case["diagnoses"],
-    }).json()
+    }, headers=_hdr(COST_ACTOR)).json()
     assert with_allergies["prescriptions"][0]["states"]["contraindication"] == "ok"
     assert without["prescriptions"][0]["states"]["contraindication"] == "no_allergy_data"
 
@@ -216,7 +216,7 @@ def test_review_gate_error_is_202_with_header(client):
     response = client.post("/review/fee", json={
         "region": case["region"], "service_date": case["service_date"],
         "lines": case["lines"], "diagnoses": case["diagnoses"],
-    })
+    }, headers=_hdr(COST_ACTOR))
     assert response.status_code == 202
     assert response.headers.get("X-Medgate-Degraded") == "cost"
     assert response.json()["coverage"]["undetermined_lines"] >= 1
@@ -375,9 +375,10 @@ def test_rules_production_endpoint_never_overwrites(client):
 
 
 def test_evaluation_endpoints_return_a_verdict(client):
-    offline = client.post("/evaluation/offline").json()
+    offline = client.post("/evaluation/offline", headers=_hdr(COST_ACTOR)).json()
     assert offline["verdict"] in ("通过", "不通过")
     assert "threshold_checks" in offline
-    adversarial = client.post("/evaluation/adversarial", json=_case()).json()
+    adversarial = client.post("/evaluation/adversarial", json=_case(),
+                              headers=_hdr(COST_ACTOR)).json()
     assert adversarial["probe_count"] == 4
     assert adversarial["verdict"] in ("通过", "不通过")

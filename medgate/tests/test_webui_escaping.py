@@ -26,20 +26,143 @@ TEMPLATE = re.compile(r"`([^`]*)`", re.S)
 INTERP = re.compile(r"\$\{([^{}]*)\}")
 
 
-def _ternary_branches(expr: str) -> list[str]:
-    depth, cur, out = 0, "", []
-    for ch in expr:
+def _split_ternary(expr: str) -> tuple[str, str, str] | None:
+    """顶层三元 → ``(条件, then 分支, else 分支)``；没有则 None。
+
+    R12-S-6''：此前这版实现只按"遇到 ? 就切一刀"分段，**else 分支从未被单独检查**
+    —— `x ? 'a' : evil.field` 里 `split(":")[0]` 取到的是 then 分支，
+    else 分支里的 `evil.field` 被放行。现在按顶层配对的 `?` / `:` 切开，
+    嵌套三元（`a ? b : c ? d : e`）递归处理。
+    `??`（空值合并）不是三元，不切。
+    """
+    depth = 0
+    i = 0
+    q_index = -1
+    while i < len(expr):
+        ch = expr[i]
         if ch in "([{":
             depth += 1
         elif ch in ")]}":
             depth -= 1
-        if depth == 0 and ch == "?":
+        elif depth == 0 and ch == "?" and not (i + 1 < len(expr) and expr[i + 1] == "?"):
+            q_index = i
+            break
+        i += 1
+    if q_index == -1:
+        return None
+    depth = 0
+    inner = 0
+    i = q_index + 1
+    while i < len(expr):
+        ch = expr[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and ch == "?" and not (i + 1 < len(expr) and expr[i + 1] == "?"):
+            inner += 1
+        elif depth == 0 and ch == ":":
+            if inner > 0:
+                inner -= 1
+            else:
+                break
+        i += 1
+    if i >= len(expr):
+        return None
+    return expr[:q_index], expr[q_index + 1:i], expr[i + 1:]
+
+
+def _split_top_level(expr: str, seps: tuple[str, ...]) -> list[str] | None:
+    """按顶层的分隔符切分（尊重引号与括号）；没有分隔符返回 None。"""
+    parts: list[str] = []
+    cur = ""
+    depth = 0
+    quote = ""
+    i = 0
+    while i < len(expr):
+        ch = expr[i]
+        if quote:
+            cur += ch
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in "'\"":
+            quote = ch
+            cur += ch
+            i += 1
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if depth == 0:
+            hit = None
+            for sep in seps:
+                if expr.startswith(sep, i):
+                    hit = sep
+                    break
+            if hit:
+                parts.append(cur)
+                cur = ""
+                i += len(hit)
+                continue
+        cur += ch
+        i += 1
+    if not parts:
+        return None
+    parts.append(cur)
+    return parts
+
+
+def _call_args(expr: str) -> str:
+    """取调用表达式的参数部分（按括号配对）。"""
+    start = expr.find("(")
+    if start == -1:
+        return ""
+    depth = 0
+    for i in range(start, len(expr)):
+        if expr[i] == "(":
+            depth += 1
+        elif expr[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return expr[start + 1:i]
+    return expr[start + 1:]
+
+
+def _split_args(args: str) -> list[str]:
+    """按顶层逗号切参数。"""
+    out: list[str] = []
+    depth = 0
+    cur = ""
+    for ch in args:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == "," and depth == 0:
             out.append(cur)
             cur = ""
             continue
         cur += ch
     out.append(cur)
     return out
+
+
+# 允许出现在 HTML 出口上的**本地调用**：它们自身保证返回的是已转义的片段。
+# 其余调用一律要求参数是字面量 —— 数据一旦经过函数就可能把标记带进 HTML。
+SAFE_CALLS = {
+    "esc",
+    "encodeURIComponent",
+    "rateText",          # evaluation.js：内部已 esc()
+    "icon",              # icons.js：拼的是 SVG 片段（路径与类名不含数据）
+    "statusChip",
+    "namespaceChip",
+    "candidateStatusChip",
+    "scopeLabel",
+    "badges.join",       # badges 里的每一项都已 esc() 过
+}
 
 
 def _issue(expr: str) -> str | None:
@@ -49,25 +172,70 @@ def _issue(expr: str) -> str | None:
         return None
     if expr.startswith(("esc(", "encodeURIComponent(")):
         return None
+    # 三元：**条件部分不是渲染内容**，只查 then / else 两个分支（可嵌套）。
+    parts = _split_ternary(expr)
+    if parts is not None:
+        for branch in parts[1:]:
+            issue = _issue(branch)
+            if issue:
+                return issue
+        return None
+    # 二元运算：`a + b` / `a ?? b` —— 每一侧都要各自过关。
+    # （旧扫描器把 `??` 当三元处理，`split(":")[0]` 取到的是左侧之前那一段，
+    #   于是 `coverage.total_lines ?? 0` 这类整段被跳过。）
+    binary = _split_top_level(expr, ("+", "??"))
+    if binary is not None:
+        for operand in binary:
+            issue = _issue(operand)
+            if issue:
+                return issue
+        return None
     if CALL.match(expr):
-        return None                      # 函数返回值由该函数自己负责
-    if "?" in expr:
-        for branch in _ternary_branches(expr)[1:]:
-            branch = branch.strip()
-            if not branch:
+        # R12-S-6''：此前**任何**函数/方法调用都被放行（"函数自己负责"），
+        # 于是 `JSON.stringify(evil)` / `String(evil.x)` / `evil.x.slice(0,9)`
+        # 三种形状全部漏检。现在只有 SAFE_CALLS 里的本地函数豁免，
+        # 其余调用的**参数**与**接收者**都必须是字面量。
+        name = expr.split("(", 1)[0].strip()
+        if name in SAFE_CALLS:
+            return None
+        if "." in name:
+            receiver = name.rsplit(".", 1)[0]
+            if not _is_literal(receiver):
+                return f"方法调用的接收者未转义: {receiver}"
+        for arg in _split_args(_call_args(expr)):
+            arg = arg.strip()
+            if not arg:
                 continue
-            branch = branch.split(":")[0].strip() if ":" in branch else branch
-            if branch.startswith(("'", '"')) or branch.isdigit():
+            if _is_literal(arg):
                 continue
-            if branch.startswith("esc("):
+            if arg.startswith(("esc(", "encodeURIComponent(")):
                 continue
-            return f"三元分支未转义: {branch}"
+            return f"调用 {name} 的参数未转义: {arg}"
         return None
     if re.fullmatch(r"[-+]?\d+(\.\d+)?", expr):
         return None
     if re.fullmatch(r"'[^']*'|\"[^\"]*\"", expr):
         return None
     return f"未转义: {expr}"
+
+
+def _is_literal(expr: str) -> bool:
+    """字面量（字符串 / 数字）？"""
+    expr = expr.strip()
+    if len(expr) >= 2 and expr[0] == expr[-1] and expr[0] in "'\"":
+        return True
+    return bool(re.fullmatch(r"[-+]?\d+(\.\d+)?", expr))
+
+
+def find_unescaped_in(fragments: list[str]) -> list[str]:
+    """扫描给定的模板片段，返回未转义的插值描述（供盲区自测用）。"""
+    violations: list[str] = []
+    for fragment in fragments:
+        for interp in INTERP.finditer(fragment):
+            issue = _issue(interp.group(1))
+            if issue:
+                violations.append(f"{fragment}  →  {issue}")
+    return violations
 
 
 def find_unescaped() -> list[str]:
@@ -93,6 +261,34 @@ def test_all_html_sinks_escape_backend_values():
     """所有 HTML 出口上的插值都必须转义。"""
     violations = find_unescaped()
     assert not violations, "前端存在未转义的插值：\n" + "\n".join(violations)
+
+
+def test_scanner_catches_the_three_known_blind_spots():
+    """R12-S-6'' 点名的三个盲区，扫描器必须**都**报出来。
+
+    ① 三元的 else 分支（`x ? 'a' : evil.field`）
+    ② `JSON.stringify(evil)` —— 数据经函数后可能带进 HTML
+    ③ `evil.x.slice(0, 9)` —— 方法调用同样不被豁免
+    """
+    violations = find_unescaped_in([
+        "${x ? 'a' : evil.field}",
+        "${JSON.stringify(evil)}",
+        "${evil.x.slice(0, 9)}",
+    ])
+    assert len(violations) >= 3, violations
+
+
+def test_scanner_does_not_flag_safe_shapes():
+    """收紧后的扫描器不得误伤既有写法。"""
+    violations = find_unescaped_in([
+        "${esc(a.clue_id)}",
+        "${x ? esc(a) : esc(b)}",
+        "${icon('check', 'icon icon-sm')}",
+        "${esc(String(e.at || '').replace('T', ' ').slice(0, 19))}",
+        "${esc(a ?? '—')}",
+        "${'前缀：' + esc(a)}",
+    ])
+    assert not violations, violations
 
 
 def test_scanner_actually_catches_a_removed_escape():

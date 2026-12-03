@@ -67,6 +67,7 @@ class SampleOutcome:
     needs_human: bool = False
     execution_failed: bool = False   # 判定层抛异常 / 无法执行
     non_violation_clues: int = 0     # 负样本上被豁免的提示 / 候选类线索数
+    duplicate_clues: int = 0          # 同一主体 + 同一类别的**重复**线索条数
     notes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -89,6 +90,7 @@ class SampleOutcome:
             "needs_human": self.needs_human,
             "execution_failed": self.execution_failed,
             "non_violation_clues": self.non_violation_clues,
+            "duplicate_clues": self.duplicate_clues,
             "notes": list(self.notes),
         }
 
@@ -171,6 +173,26 @@ def evaluate_sample(
             outcome.hallucination = True
     outcome.cross_gate_violation = _cross_gate_violation(list(result.clues))
 
+    # **重复线索**（R12-S-3''）：同一主体 + 同一类别出现多条 → 判失败。
+    # 此前 FP 按**类别集合**判定、重复数不进任何指标，豁免上限又只配在负样本 ——
+    # 于是在正样本上「×100 条重复『限价不符』」（证据齐全、版本正确）也能
+    # passed=True。一个狂造重复线索的实现照样拿到"通过"。
+    # 判据：同一 (类别, 主体类型, 主体号) 只能有一条线索 ——
+    # 同一笔明细不会对同一类判定出两条同义线索。
+    seen_clue_keys: set[tuple[str, str, str]] = set()
+    duplicates = 0
+    for clue in result.clues:
+        key = (
+            str(clue.get("category") or ""),
+            str(clue.get("subject_type") or ""),
+            str(clue.get("subject_ref") or ""),
+        )
+        if key in seen_clue_keys:
+            duplicates += 1
+        else:
+            seen_clue_keys.add(key)
+    outcome.duplicate_clues = duplicates
+
     # 版本是否正确：线索的版本三元组必须与案件解析出的版本一致
     expected_triple = (result.version_key or {}).get("catalog_version")
     for clue in result.clues:
@@ -211,6 +233,7 @@ def run_offline_evaluation(
         if o.expect_max_non_violation is not None
         and o.non_violation_clues > o.expect_max_non_violation
     ]
+    duplicated = [o for o in outcomes if o.duplicate_clues > 0]
 
     expected_total = sum(len(o.expected_categories) for o in outcomes)
     actual_total = sum(len(o.actual_categories) for o in outcomes)
@@ -234,6 +257,10 @@ def run_offline_evaluation(
         hard_failures.append(
             f"负样本产出的非违规线索超量 {len(over_exempt)} 例"
             f"（豁免白名单不是无限豁免）")
+    if duplicated:
+        hard_failures.append(
+            f"重复线索 {len(duplicated)} 例"
+            f"（同一主体同一类别只能有一条线索，重复洪泛同样判失败）")
     # 漏报 / 误报 / 阻断与未判定判错：**同样是失败**。
     # 此前这四类只进明细与 by_layer，不进 passed——
     # 于是"实现一条线索都不出"也能拿到 passed=True，

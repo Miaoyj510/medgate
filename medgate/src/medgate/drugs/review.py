@@ -78,7 +78,14 @@ from ..codes import (
     RULE_INDICATION,
     SUBJECT_PRESCRIPTION,
 )
-from ..elements import ElementIndex, case_elements, load_index, match_elements, split_terms
+from ..elements import (
+    ElementIndex,
+    case_elements,
+    contradicted_required,
+    load_index,
+    match_elements,
+    split_terms,
+)
 from ..rules.resolver import bind_clues
 from ..models import DrugLabel
 from .ddi import evaluate_ddi
@@ -710,7 +717,18 @@ def evaluate_prescription(
                 # 疑似表述只影响**与本药适应症相关**的要素（R11-Z-4）：
                 # 用药侧此前完全不看 uncertain，两闸对同一不确定性处置相反。
                 relevant_suspected = sorted(set(case.suspected_codes) & required_codes)
-                if relevant_suspected:
+                # 矛盾记载 = 同一要素既被确认又被明确否认（R12-Z-3''）：
+                # 费用侧同一形状判"确定不符"，用药侧此前判"确定命中"——
+                # 两闸对同一份病历结论相反。CR-1「不确定取更不出结论的一侧」
+                # → 两闸都判未判定，进人工。
+                contradicted = contradicted_required(idx, case, required_codes)
+                if contradicted:
+                    states["indication"] = IND_UNKNOWN
+                    reasons.append(
+                        "适应症要素存在确认与否定并存的矛盾记载（"
+                        + "、".join(contradicted)
+                        + "），未判定（需药师确认）")
+                elif relevant_suspected:
                     states["indication"] = IND_UNKNOWN
                     reasons.append(
                         "适应症要素存在疑似/待排表述（"
