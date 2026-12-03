@@ -129,6 +129,22 @@ class AppealDecisionIn(BaseModel):
     reason: str = Field(..., min_length=1)
 
 
+class RuleConfirmIn(BaseModel):
+    """规则候选的人工确认（PRD 9.5 S8 / FR-RULE-02）。
+
+    **确认是发布的前置**：三方（费用类：医保办 + 规则维护岗；用药类：药师 +
+    规则维护岗）确认齐了才能发布。此前这一步**没有任何接口入口**，
+    只能从 Python 里调 `rules.confirm()` —— 治理链在接口面上断了一截。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: str = Field(..., description="确认人角色（须在资格表登记）")
+    conclusion: Literal["agree", "reject"] = Field(default="agree", description="确认结论")
+    note: str = Field(default="", description="复核意见")
+    namespace: str | None = Field(default=None, description="命名空间，同码多义时必填")
+
+
 class RuleReleaseIn(BaseModel):
     """发布 / 灰度一条候选规则（R10-B1：此前 release() 无任何入口）。"""
 
@@ -452,6 +468,21 @@ def create_app() -> FastAPI:
         detail = case_detail(session, case_id)
         if not detail.get("found"):
             raise HTTPException(status_code=404, detail=f"案件 {case_id} 不存在")
+        # 每条申诉标注"**当前身份**能不能做"（服务端判定）：
+        # 前端不自己推导角色口径 —— 猜错就是"按钮能点但点了 403"。
+        roles = set(identity["roles"])
+        actor = identity["actor"]
+        for appeal in detail.get("appeals", []):
+            required = appeal.get("required_role") or ""
+            appeal["can_decide"] = (
+                appeal.get("status") != "decided"
+                and any(row.get("actor") == actor
+                        for row in appeal.get("eligible_reviewers") or [])
+            )
+            appeal["can_pack"] = (
+                (not required) or (required in roles)
+                or (ROLE_RULE_MAINTAINER in roles)
+            )
         return detail
 
 
@@ -603,7 +634,8 @@ def create_app() -> FastAPI:
                               session: Session = Depends(get_session)):
         from .orchestration.signoff import archive_case
 
-        result = archive_case(session, case_id, actor=identity["actor"])
+        result = archive_case(session, case_id, actor=identity["actor"],
+                              reason=payload.reason)
         return _gate_response(result)
 
     # ---------- 申诉回环 ----------
@@ -701,6 +733,78 @@ def create_app() -> FastAPI:
             "note": "同码不同命名空间并存；同命名空间多候选不纳入并列出（R8-B6）",
         }
 
+    @app.get("/rules/candidates")
+    def rules_candidates(session: Session = Depends(get_session)):
+        """待人工确认的候选规则（FR-RULE-02 / PRD 9.5 S8）。
+
+        演示工作台靠它把「候选 → 三方确认 → 发布 → 参与判定」这条治理链
+        走通；没有它，规则台账页只能回滚、不能发布。
+        """
+        from .models import RuleCandidate
+        from .rules import confirmations_for, required_confirmer_roles
+
+        rows = session.scalars(
+            select(RuleCandidate).order_by(RuleCandidate.id)
+        ).all()
+        out: list[dict[str, Any]] = []
+        for candidate in rows:
+            required = list(required_confirmer_roles(candidate))
+            agreed = {
+                row.role for row in confirmations_for(session, candidate)
+                if row.conclusion == "agree"
+            }
+            pending = [role for role in required if role not in agreed]
+            out.append({
+                "rule_code": candidate.rule_code,
+                "rule_name": candidate.rule_name,
+                "namespace": candidate.namespace or "CN",
+                "family": candidate.rule_family,
+                "classification": candidate.classification,
+                "status": candidate.status,
+                "region_code": candidate.region_code,
+                "binding_ok": bool(candidate.binding_ok),
+                "boundary_flag": bool(candidate.boundary_flag),
+                "source_clause_text": candidate.source_clause_text,
+                "dsl": candidate.dsl_json,
+                "required_roles": required,
+                "agreed_roles": sorted(agreed),
+                "pending_roles": pending,
+                "confirmed": not pending,
+            })
+        return {"count": len(out), "candidates": out}
+
+    @app.post("/rules/{rule_code}/confirm")
+    def confirm_rule_endpoint(rule_code: str, payload: RuleConfirmIn,
+                              identity: dict = Depends(resolve_actor),
+                              session: Session = Depends(get_session)):
+        """人工确认一条候选规则（三方确认，PRD 9.5 S8）。
+
+        角色由服务端从**资格表**推出：自称的角色一律拒绝。
+        """
+        from .models import RuleCandidate
+        from .rules import confirm
+
+        if payload.role not in identity["roles"]:
+            raise HTTPException(status_code=403, detail={
+                "detail": f"你未登记「{payload.role}」角色，不得以该角色确认规则"
+                           f"（当前角色：{'/'.join(identity['roles']) or '（无）'}）"})
+        stmt = select(RuleCandidate).where(RuleCandidate.rule_code == rule_code)
+        if payload.namespace and payload.namespace != "CN":
+            stmt = stmt.where(RuleCandidate.namespace == payload.namespace)
+        candidates = list(session.scalars(stmt.order_by(RuleCandidate.id)).all())
+        if not candidates:
+            raise HTTPException(status_code=404, detail={
+                "detail": f"规则号 {rule_code} 没有对应的候选规则"})
+        if len(candidates) > 1:
+            raise HTTPException(status_code=409, detail={
+                "detail": (f"规则号 {rule_code} 在多个命名空间下都有候选，"
+                           "请指明 namespace")})
+        result = confirm(
+            session, candidates[0], reviewer=identity["actor"], role=payload.role,
+            note=payload.note, conclusion=payload.conclusion,
+        )
+        return result
+
     @app.get("/rules/conflicts")
     def rules_conflicts(session: Session = Depends(get_session)):
         """属地增补规则与国家规则的覆盖冲突（FR-RULE-05）。"""
@@ -778,8 +882,10 @@ def create_app() -> FastAPI:
     @app.post("/shadow/run")
     def shadow_run(payload: CaseIn, identity: dict = Depends(resolve_actor),
                    session: Session = Depends(get_session)):
-        """影子运行一次。**必须带身份**：它会写命中记录（RuleHit）。"""
-        """影子运行一次（只记录命中，不干预判定）。"""
+        """影子运行一次。**必须带身份**：它会写命中记录（RuleHit）。
+
+        只记录命中、不干预判定；命中分布是规则迭代看板与疑似误报清单的输入。
+        """
         from .evaluation import run_shadow
 
         case = payload.model_dump()
@@ -787,6 +893,34 @@ def create_app() -> FastAPI:
         if extra_fields:
             case["extra_fields"] = extra_fields
         return run_shadow(session, case)
+
+    @app.post("/shadow/run/case/{case_id}")
+    def shadow_run_case(case_id: str, identity: dict = Depends(resolve_actor),
+                        session: Session = Depends(get_session)):
+        """对**已受理**的案件跑一次影子（用受理时固化的原始材料）。
+
+        影子运行需要完整案件（费用明细 / 处方 / 诊断），而列表接口不返回这些；
+        这里从卷宗快照 `raw_json` 里取 —— 与 FR-GATE-04「按受理时点重建」同源。
+        """
+        import json as _json
+
+        from .evaluation import run_shadow
+        from .models import CaseRecord
+
+        record = session.scalars(
+            select(CaseRecord).where(CaseRecord.case_id == case_id)
+        ).first()
+        if record is None:
+            raise HTTPException(status_code=404, detail={
+                "detail": f"案件 {case_id} 不存在"})
+        try:
+            raw = _json.loads(record.raw_json or "{}")
+        except ValueError:
+            raw = {}
+        if not raw:
+            raise HTTPException(status_code=409, detail={
+                "detail": f"案件 {case_id} 没有受理时的原始材料快照，无法跑影子"})
+        return run_shadow(session, raw, case_id=case_id)
 
     @app.get("/shadow/summary")
     def shadow_summary_endpoint(session: Session = Depends(get_session)):

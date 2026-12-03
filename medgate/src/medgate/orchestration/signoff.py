@@ -69,6 +69,7 @@ from ..models import (
     GATE_DRUG,
     AuditEvent,
     CaseRecord,
+    EvidencePack,
     Notification,
     SignerRegistry,
     SignoffRecord,
@@ -695,6 +696,7 @@ def case_detail(session: Session, case_id: str) -> dict[str, Any]:
     **不重算** —— 与 FR-APPEAL-02「申诉复核以快照为准」同源（HB-10）。
     """
     from ..models import AppealRecord
+    from .appeal import SUBJECT_ROLE, eligible_reviewers
 
     record = session.scalars(
         select(CaseRecord).where(CaseRecord.case_id == case_id)
@@ -706,6 +708,16 @@ def case_detail(session: Session, case_id: str) -> dict[str, Any]:
         select(AppealRecord).where(AppealRecord.case_id == case_id)
         .order_by(AppealRecord.id)
     ).all()
+    # 证据包是否已就绪：复议的前置是六层齐备（HB-7），前端据此决定
+    # 「裁定」是直接提交还是先组装证据包。
+    pack_ready = {
+        row.appeal_id: bool(row.complete)
+        for row in session.scalars(
+            select(EvidencePack).where(
+                EvidencePack.appeal_id.in_([row.id for row in appeals])
+            )
+        ).all()
+    } if appeals else {}
     return {
         "found": True,
         "case": {
@@ -739,6 +751,13 @@ def case_detail(session: Session, case_id: str) -> dict[str, Any]:
                 "decision_reason": row.decision_reason,
                 "decided_by": row.decided_by,
                 "decided_role": row.decided_role,
+                # 可裁决人（含回避原签核人）：前端据此把「裁定」按钮
+                # 置灰或放行。此前前端拿不到这份名单，只能靠"当前角色
+                # 是不是对的岗位"猜，猜错就变成静默的不可裁决。
+                "eligible_reviewers": eligible_reviewers(session, row),
+                "required_role": SUBJECT_ROLE.get(
+                    str(row.clue_id or "").partition(":")[0], ""),
+                "pack_ready": bool(pack_ready.get(row.id)),
             }
             for row in appeals
         ],
@@ -1004,6 +1023,7 @@ def archive_case(
     *,
     actor: str,
     evidence_pack_ready: bool = True,
+    reason: str | None = None,
 ) -> dict[str, Any]:
     """归档（PRD 8.5：`ARCHIVING` 的唯一合法前驱是 `G1_BOTH_SIGNED`）。
 
@@ -1051,6 +1071,7 @@ def archive_case(
     _audit(session, case_id, "case.archived", {
         "actor": actor, "audit_ref": record.audit_ref,
         "version_triple": record.version_triple, "round": record.round,
+        "reason": reason or "",
     })
     session.flush()
     return {"ok": True, "status": record.status}

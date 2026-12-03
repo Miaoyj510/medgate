@@ -44,3 +44,6 @@ Thumbs.db
 /_*.txt
 /_*.md
 /_*.out
+
+# 评审 agent 的探针目录（不入库）
+Temp/

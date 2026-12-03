@@ -44,7 +44,6 @@ from ..codes import (
     HB_SNAPSHOT_UNAVAILABLE,
     ROLE_CLINICAL_PHARMACIST,
     ROLE_COST_REVIEWER,
-    ROLE_RULE_MAINTAINER,
 )
 from ..models import (
     APPEAL_DECIDED,
@@ -605,11 +604,16 @@ def withdrawn_clues(session: Session, case_id: str) -> dict[str, str]:
 def eligible_reviewers(session: Session, appeal: Any) -> list[dict[str, Any]]:
     """当前**可以裁决**这条申诉的账户（PRD 8.9 A4 + 回避规则）。
 
-    规则：① 角色要与线索主体对口（费用线索 → 医保办）；② **不得是原签核人**（回避）；
-    ③ 规则维护岗可代裁（属地配置的兜底）。
+    规则：① 角色要与线索主体对口（费用线索 → 医保办）；② **不得是原签核人**（回避）。
 
     为什么要列出来：最小配置（每岗只有 1 人）时，申诉会**永远无人可裁决**，
     案件停在 APPEAL_PACKET —— 此前这条死路是**静默**的（R11-Q-1'）。
+
+    口径对齐（1.24）：这份名单此前把**规则维护岗**也列了进去，注释写"可代裁"，
+    但 `decide_appeal` 对"角色与线索主体对口"的校验（HB-9）会直接拒绝维护岗 ——
+    也就是说名单说有解，实际提交会被打回。列一个提交通不过的人进去，
+    恰好把"无人可裁"这个死路藏了起来，与 Q-1' 的裁决（**让死锁可见**）相反。
+    现在名单只列**真能提交通过**的人：名单为空 = 当前无人可裁决。
     """
     subject_type = str(appeal.clue_id or "").partition(":")[0]
     expected_role = SUBJECT_ROLE.get(subject_type, "")
@@ -618,11 +622,6 @@ def eligible_reviewers(session: Session, appeal: Any) -> list[dict[str, Any]]:
             select(SignoffRecord).where(SignoffRecord.case_id == appeal.case_id)
         ).all()
     }
-    maintainers = [
-        row.actor for row in session.scalars(
-            select(SignerRegistry).where(SignerRegistry.role == ROLE_RULE_MAINTAINER)
-        ).all()
-    ]
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for row in session.scalars(select(SignerRegistry)).all():
@@ -632,10 +631,6 @@ def eligible_reviewers(session: Session, appeal: Any) -> list[dict[str, Any]]:
             continue
         seen.add(row.actor)
         out.append({"actor": row.actor, "role": row.role})
-    for actor in maintainers:
-        if actor not in seen:
-            seen.add(actor)
-            out.append({"actor": actor, "role": ROLE_RULE_MAINTAINER})
     return out
 
 

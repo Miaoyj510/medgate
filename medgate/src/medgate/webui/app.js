@@ -33,6 +33,22 @@ export function el(html) {
   return tpl.content.firstElementChild;
 }
 
+/** 多根元素：返回 DocumentFragment。
+ *
+ *  `el()` 只保留**第一个**根节点 —— 传并列的多个根节点时，其余的会被
+ *  **静默丢掉**，表现为弹窗里少一个字段。此前「申诉」弹窗的「期望处置」
+ *  就是这样消失的：提交时 `querySelector('#appeal-action')` 抛空指针，
+ *  整个申诉动作在界面上毫无反应。
+ *
+ *  用法：多根结构一律用 elAll，并在**append 之前**把要读的元素引用抓出来
+ *  （append 后 fragment 被清空，再 query 就找不到了）。
+ */
+export function elAll(html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html.trim();
+  return tpl.content;
+}
+
 /* ---------------------------------------------------------------- 状态 */
 export const state = {
   view: 'workbench',

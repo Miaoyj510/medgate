@@ -1,7 +1,7 @@
 /** P1 · 案件工作台：案件列表 → 线索（四要素）→ 双岗签核 → 申诉。 */
 import { api, ApiError, getIdentity } from '../api.js';
 import { icon } from '../icons.js';
-import { esc, el, state, toast, openModal, refresh } from '../app.js';
+import { esc, el, elAll, state, toast, openModal, refresh } from '../app.js';
 
 const GROUP_META = {
   violation: { label: '违规', chip: 'chip-violation', icon: 'alertTriangle' },
@@ -271,6 +271,7 @@ function renderSide() {
           <button type="button" class="btn" data-sign="cross" data-conclusion="agree">${icon('check', 'icon icon-sm')}裁决跨闸门冲突</button>
         ` : ''}
         ${myGate ? `<button type="button" class="btn btn-ghost btn-sm" data-waive="${myGate === 'cost' ? 'drug' : 'cost'}">${icon('shield', 'icon icon-sm')}声明该侧无判定内容（免除签核）</button>` : ''}
+        ${status.archivable ? `<button type="button" class="btn btn-primary" data-archive="1">${icon('archive', 'icon icon-sm')}归档案件</button>` : ''}
       </div>
       <div class="signoff-note">
         当前身份 <b>${esc(me.actor || '未选择')}</b> · ${esc(me.role || '')}。
@@ -282,15 +283,7 @@ function renderSide() {
     <div class="card">
       <div class="panel-head"><h2>申诉回环</h2><span class="sub">${esc(appeals.length)} 条</span></div>
       ${appeals.length === 0 ? `<div class="empty" style="padding:20px">${icon('scale')}<div>本件暂无申诉</div></div>`
-        : appeals.map((a) => `<div class="appeal-item">
-            <div class="appeal-head">
-              <span class="chip chip-outline">${esc(a.clue_id)}</span>
-              <span class="chip ${a.status === 'decided' ? 'chip-ok' : 'chip-advisory'}">${esc(a.status === 'decided' ? (a.decision || '已决') : '处理中')}</span>
-              <span class="helper">${esc(a.appellant_role || '')}</span>
-            </div>
-            <div class="appeal-reason">${esc(a.reason || '')}</div>
-            ${a.decision ? `<div class="helper">结论：${esc(a.decision)}${a.decided_by ? ` · ${esc(a.decided_by)}（${esc(a.decided_role || '')}）` : ''}</div>` : ''}
-          </div>`).join('')}
+        : appeals.map((a) => appealCard(a)).join('')}
     </div>
 
     <div class="card">
@@ -302,6 +295,9 @@ function renderSide() {
           <dt>签核轮次</dt><dd>${esc(detail.case.round ?? 1)}</dd>
           <dt>创建时间</dt><dd>${esc(detail.case.created_at || '—')}</dd>
         </dl>
+        <div class="signoff-actions" style="padding:10px 0 0">
+          <button type="button" class="btn btn-sm" data-audit="1">${icon('history', 'icon icon-sm')}审计轨迹</button>
+        </div>
       </div>
     </div>`;
 
@@ -310,6 +306,19 @@ function renderSide() {
   });
   const waiveBtn = host.querySelector('[data-waive]');
   if (waiveBtn) waiveBtn.addEventListener('click', () => openWaive(waiveBtn.dataset.waive));
+  const archiveBtn = host.querySelector('[data-archive]');
+  if (archiveBtn) archiveBtn.addEventListener('click', () => openArchive());
+  const auditBtn = host.querySelector('[data-audit]');
+  if (auditBtn) auditBtn.addEventListener('click', () => openAudit());
+  host.querySelectorAll('[data-pack]').forEach((btn) => {
+    btn.addEventListener('click', () => openEvidencePack(btn.dataset.pack));
+  });
+  host.querySelectorAll('[data-decide]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const appeal = (detail.appeals || []).find((x) => String(x.id) === btn.dataset.decide);
+      if (appeal) openDecide(appeal);
+    });
+  });
 }
 
 /* ------------------------------------------------------------ 动作 */
@@ -372,8 +381,168 @@ async function openWaive(gate) {
   });
 }
 
+/* ------------------------------------------------------------ 复议 / 归档 / 留痕 */
+
+/** 复议结论四类（PRD 8.9 A4/A5）。 */
+const DECISION_OPTIONS = [
+  { value: '维持', label: '维持原结论' },
+  { value: '撤销线索', label: '撤销该线索' },
+  { value: '修正规则', label: '修正规则（不自动发布）' },
+  { value: '升级人工', label: '升级人工' },
+];
+
+/** 证据包六层（PRD 8.7 HB-7）。 */
+const LAYER_ORDER = ['原始记录', '编码', '目录条目', '规则条款', '判定链路', '人工签核轨迹'];
+
+/* 一条申诉：能不能「裁定」由**服务端给的合格复议人名单**说了算，
+ * 前端不自己推导角色 —— 角色口径在服务端，前端猜就会猜错（HB-9）。 */
+function appealCard(a) {
+  const decided = a.status === 'decided';
+  const reviewers = a.eligible_reviewers || [];
+  // 「能不能裁 / 能不能看证据包」由**服务端**按调用者身份判定
+  // （can_decide / can_pack）；前端不自己推导角色口径。
+  const canDecide = a.can_decide === true;
+  const canPack = a.can_pack !== false;
+  // 用字符串拼接而不是模板字面量：这段是**纯文本**（不是 HTML），
+  // 真正进 innerHTML 时再统一走 esc()，避免双重转义。
+  const names = reviewers.map((r) => r.actor).join('、');
+  const hint = reviewers.length
+    ? '可裁决：' + names + '（' + (a.required_role || '—') + '，已回避本案原签核人）'
+    : '当前无人可裁决：该岗只有本案原签核人，须另一名同岗人员复议';
+  return `<div class="appeal-item">
+    <div class="appeal-head">
+      <span class="chip chip-outline">${esc(a.clue_id)}</span>
+      <span class="chip ${decided ? 'chip-ok' : 'chip-advisory'}">${esc(decided ? (a.decision || '已决') : '处理中')}</span>
+      <span class="helper">${esc(a.appellant_role || '')}</span>
+      <span class="helper mono" style="margin-left:auto">#${esc(a.id)}</span>
+    </div>
+    <div class="appeal-reason">${esc(a.reason || '')}</div>
+    ${a.decision ? `<div class="helper">结论：${esc(a.decision)}${a.decided_by ? ` · ${esc(a.decided_by)}（${esc(a.decided_role || '')}）` : ''}</div>` : ''}
+    <div class="helper">${esc(hint)}</div>
+    <div class="signoff-actions" style="padding:8px 0 0">
+      <button type="button" class="btn btn-sm" data-pack="${esc(a.id)}" ${canPack ? '' : 'disabled'}
+        title="${esc(canPack ? '查看六层证据包' : '组装该证据包需要「' + (a.required_role || '—') + '」或规则维护岗（当前身份不符）')}">${icon('package', 'icon icon-sm')}证据包</button>
+      <button type="button" class="btn btn-sm btn-primary" data-decide="${esc(a.id)}" ${decided || !canDecide ? 'disabled' : ''}
+        title="${esc(canDecide ? '填写复议结论并提交' : (decided ? '该申诉已裁定' : '你不是本申诉的合格复议人（角色须对口且回避原签核人）'))}">${icon('scale', 'icon icon-sm')}裁定</button>
+    </div>
+  </div>`;
+}
+
+/** 复议裁定：四类结论 + 理由必填。 */
+function openDecide(appeal) {
+  const body = elAll(`<div class="field">
+    <label for="decide-action">复议结论（必填）</label>
+    <select class="select" id="decide-action">
+      ${DECISION_OPTIONS.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join('')}
+    </select>
+  </div>
+  <div class="field">
+    <label for="decide-reason">裁定理由与依据（必填）</label>
+    <textarea class="textarea" id="decide-reason" placeholder="写明复议依据（结论必须附理由，PRD 8.5）"></textarea>
+  </div>
+  <div class="helper">线索 <b>${esc(appeal.clue_id)}</b> · 复议岗位 <b>${esc(appeal.required_role || '—')}</b>；
+    处理人不得是本案原签核人（回避，HB-9）。${appeal.pack_ready ? '' : '证据包尚未就绪，提交时会先组装（HB-7）。'}</div>`);
+  const reasonBox = body.querySelector('#decide-reason');
+  const actionBox = body.querySelector('#decide-action');
+  openModal({
+    title: `复议裁定 · ${esc(appeal.clue_id)}`,
+    body,
+    actions: [
+      { label: '取消' },
+      {
+        label: '提交裁定',
+        variant: 'btn-primary',
+        onClick: async () => {
+          const reason = reasonBox.value.trim();
+          const decision = actionBox.value;
+          if (!reason) { toast('裁定理由不能为空', 'error'); return true; }
+          try {
+            if (!appeal.pack_ready) {
+              const pack = await api.evidencePack(appeal.id);
+              if (!pack.ok) {
+                toast(pack.reason || '证据包六层不齐，无法进入复议（HB-7）', 'error');
+                return true;
+              }
+            }
+            await api.decideAppeal(appeal.id, { decision, reason });
+            toast(`复议结论已提交：${esc(decision)}`, 'ok');
+            await refresh();
+          } catch (err) {
+            toast(err instanceof ApiError ? err.message : String(err), 'error');
+            return true;
+          }
+          return false;
+        },
+      },
+    ],
+  });
+}
+
+/** 证据包六层查看（PRD 8.7）。 */
+async function openEvidencePack(appealId) {
+  let pack;
+  try {
+    pack = await api.evidencePack(appealId);
+  } catch (err) {
+    toast(err instanceof ApiError ? err.message : String(err), 'error');
+    return;
+  }
+  const layers = pack.layers || {};
+  const body = elAll(`<div class="helper">申诉 #${esc(appealId)} · 快照 <span class="mono">${esc(pack.snapshot_id ?? '—')}</span> ·
+    ${(pack.missing_layers || []).length === 0 ? '六层齐备' : '不齐：' + esc((pack.missing_layers || []).join('、'))}</div>
+    <div class="clue-list" style="padding:0">
+      ${LAYER_ORDER.map((name) => `<div class="clue">
+        <header class="clue-head"><span class="chip chip-outline">${esc(name)}</span></header>
+        <div class="clue-body"><pre class="mono" style="white-space:pre-wrap;word-break:break-word;margin:0">${esc(JSON.stringify(layers[name] ?? null, null, 2))}</pre></div>
+      </div>`).join('')}
+    </div>`);
+  openModal({
+    title: '证据包 · 六层',
+    body,
+    actions: [{ label: '关闭', variant: 'btn-primary' }],
+  });
+}
+
+/** 审计轨迹（PRD 8.11 / FR-GATE-04：按任意时点重建签核轨迹）。 */
+async function openAudit() {
+  let res;
+  try {
+    res = await api.audit(state.selectedId);
+  } catch (err) {
+    toast(err instanceof ApiError ? err.message : String(err), 'error');
+    return;
+  }
+  const events = res.events || [];
+  const body = el(`<div class="clue-list" style="padding:0">
+    ${events.length === 0 ? `<div class="empty">${icon('inbox')}<div>暂无审计事件</div></div>` : events.map((e) => `
+      <div class="clue">
+        <header class="clue-head">
+          <span class="chip chip-outline">${esc(e.event)}</span>
+          <span class="helper mono" style="margin-left:auto">${esc(String(e.at || '').replace('T', ' ').slice(0, 19))}</span>
+        </header>
+        <div class="clue-body"><pre class="mono" style="white-space:pre-wrap;word-break:break-word;margin:0">${esc(JSON.stringify(e.payload || {}, null, 2))}</pre></div>
+      </div>`).join('')}
+  </div>`);
+  openModal({
+    title: `审计轨迹 · ${esc(state.selectedId || '')}`,
+    body,
+    actions: [{ label: '关闭', variant: 'btn-primary' }],
+  });
+}
+
+/** 归档：ARCHIVED 是终态，归档后只能走申诉回环。 */
+function openArchive() {
+  reasonModal('归档案件', {
+    hint: '归档前会再校验四道闸门（双岗齐备 / 跨闸门冲突已裁决 / 降级已确认 / 依据四要素齐备）。归档是终态，此后只能走申诉回环。',
+    confirmLabel: '确认归档',
+    onSubmit: async (reason) => {
+      await api.archiveCase(state.selectedId, { reason });
+    },
+  });
+}
+
 function openAppeal(clueId) {
-  const body = el(`<div class="field">
+  const body = elAll(`<div class="field">
     <label for="appeal-reason">申诉理由（必填）</label>
     <textarea class="textarea" id="appeal-reason" placeholder="例如：该用药存在临床必要性，属合理用药"></textarea>
   </div>
@@ -383,6 +552,10 @@ function openAppeal(clueId) {
       <option>撤销线索</option><option>维持</option><option>修正规则</option><option>升级人工</option>
     </select>
   </div>`);
+  // append 之前把元素引用抓出来：fragment 一旦被 append 就被清空，
+  // 之后再 querySelector 会返回 null。
+  const reasonBox = body.querySelector('#appeal-reason');
+  const actionBox = body.querySelector('#appeal-action');
   openModal({
     title: `对线索发起申诉 · ${esc(clueId)}`,
     body,
@@ -392,8 +565,8 @@ function openAppeal(clueId) {
         label: '提交申诉',
         variant: 'btn-primary',
         onClick: async () => {
-          const reason = body.querySelector('#appeal-reason').value.trim();
-          const expected = body.querySelector('#appeal-action').value;
+          const reason = reasonBox.value.trim();
+          const expected = actionBox.value;
           if (!reason) { toast('申诉理由不能为空', 'error'); return true; }
           try {
             await api.appeal(state.selectedId, { clue_id: clueId, reason, expected_action: expected });
@@ -457,6 +630,11 @@ export async function renderWorkbench(main) {
   }
   if (!state.selectedId && state.cases.length) {
     state.selectedId = state.cases[0].case_id;
+  }
+  // 每次进入工作台都要**重取当前案件的详情**：签核 / 申诉 / 归档之后
+  // 状态与线索都变了，沿用上一次的 detail 会让面板显示旧状态 ——
+  // 演示时表现为"签完了但签核栏还是待签"。
+  if (state.selectedId) {
     await loadDetail(state.selectedId);
   }
   renderList();
