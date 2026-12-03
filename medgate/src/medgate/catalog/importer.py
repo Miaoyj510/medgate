@@ -25,6 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import MAX_LENGTHS, CatalogAlias, CatalogEntry, CodeMapping, PriceStandard
+from ..models.coding import CODE_SYSTEMS
 
 # 目录文件常见表头 → 内部字段
 FIELD_ALIASES: dict[str, tuple[str, ...]] = {
@@ -677,6 +678,14 @@ def import_codes(path: str | Path, session: Session) -> ImportReport:
         problems: list[RowIssue] = []
         if not code_system:
             problems.append(RowIssue(idx, "error", "code_system", "缺少编码体系", raw_row))
+        elif code_system not in CODE_SYSTEMS:
+            # 编码体系必须落在五大体系内（R11-S-17'）：
+            # 此前乱码体系照样 inserted 成功，之后在判定层变成
+            # "体系不可识别"，但库里已经多了一条永远判不了的条目。
+            problems.append(RowIssue(
+                idx, "error", "code_system",
+                f"编码体系「{code_system}」不在五大体系内"
+                f"（{'/'.join(CODE_SYSTEMS)}）", raw_row))
         if not code:
             problems.append(RowIssue(idx, "error", "code", "缺少编码", raw_row))
         if not name:

@@ -85,17 +85,24 @@ def _diagnosis_to_dict(diagnosis: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def _merge(existing: list[dict[str, Any]], extracted: list[dict[str, Any]],
-           key: str) -> list[dict[str, Any]]:
+def _merge(
+    existing: list[dict[str, Any]],
+    extracted: list[dict[str, Any]],
+    key: str,
+    unmergeable: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """已有结构化数据优先，抽取结果只补空缺。
 
     **同名多行时不得按第一条合并**（R10-S12）：HIS 里有
     「阿莫西林胶囊 0.25g」「阿莫西林胶囊 0.5g」两行时，
     模型抽到的剂量会挂到**第一行**上，另一行仍空 —— 挂错行比不挂更危险。
     现在合并键带上规格与剂量单位；仍然无法唯一定位时**不合并**，
-    交给下游按"要素缺失"处理（不猜）。
+    并把"没合并上"记进 `unmergeable`（R11-S-21'）——
+    静默丢弃等于"把已抽到的证据扔掉，再要求补件"。
     """
     merged = [dict(item) for item in existing]
+    if unmergeable is None:
+        unmergeable = []
     for item in extracted:
         name = str(item.get(key) or "").strip()
         if not name:
@@ -112,7 +119,15 @@ def _merge(existing: list[dict[str, Any]], extracted: list[dict[str, Any]],
                 == str(item.get("dose_unit") or "").strip()
             ]
             if len(narrowed) != 1:
-                continue      # 无法唯一定位 → 不合并（不猜）
+                # 无法唯一定位 → 不合并（不猜），但**必须留痕**（R11-S-21'）：
+                # 静默丢弃等于"把已抽到的证据扔掉，再要求补件"。
+                unmergeable.append({
+                    "key": key,
+                    "name": name,
+                    "candidates": [str(m.get(key) or "") for m in candidates],
+                    "reason": "同名多条目且规格/剂量单位无法唯一定位，抽取结果未合并",
+                })
+                continue
             candidates = narrowed
         hit = candidates[0] if candidates else None
         if hit is None:
@@ -189,18 +204,28 @@ def run_intake(
 
     extracted_drugs = [d.to_dict() for d in result.drugs]
     extracted_diagnoses = [d.to_dict() for d in result.diagnoses]
+    unmergeable: list[dict[str, Any]] = []
     prescriptions = _merge(
         list(case.get("prescriptions") or []),
         [_drug_to_prescription(d, i) for i, d in enumerate(extracted_drugs, start=1)],
-        "name",
+        "name", unmergeable,
     )
     diagnoses = _merge(
         list(case.get("diagnoses") or []),
         [_diagnosis_to_dict(d) for d in extracted_diagnoses],
-        "name",
+        "name", unmergeable,
     )
 
     governance: list[dict[str, Any]] = []
+    for item in unmergeable:
+        # 抽到了但挂不上去 → 进治理待办，人工确认挂哪一行（R11-S-21'）
+        governance.append({
+            "category": GOV_INFO_MISSING,
+            "subject": item.get("name") or "要素抽取",
+            "reason": item.get("reason") or "抽取结果无法合并",
+            "hint": "HIS 同名多条目且规格无法区分：请人工确认抽取结果归属哪一行",
+            "candidates": list(item.get("candidates") or []),
+        })
     for item in result.missing_fields:
         governance.append({
             "category": GOV_INFO_MISSING,

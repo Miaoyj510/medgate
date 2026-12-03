@@ -44,6 +44,24 @@ def norm(text: str | None) -> str:
     return _NOISE.sub("", halfwidth(str(text))).lower()
 
 
+def norm_with_map(text: str | None) -> tuple[str, list[int]]:
+    """归一 + 每个归一字符对应的**原文下标**。
+
+    语气判定要在**原文**上找标记（「2 型糖尿病」这种词内带空格的写法，
+    归一后位置对不上原文），所以归一时把位置映射一起带出来（R11-Z-3）。
+    """
+    if not text:
+        return "", []
+    out: list[str] = []
+    positions: list[int] = []
+    for index, ch in enumerate(halfwidth(str(text))):
+        if _NOISE.match(ch):
+            continue
+        out.append(ch.lower())
+        positions.append(index)
+    return "".join(out), positions
+
+
 def split_terms(value: str | None) -> list[str]:
     """逗号 / 中文逗号分隔的列表。"""
     if not value:
@@ -159,6 +177,15 @@ _SUSPICION_MARKERS = ("疑似", "可能", "待排", "待查", "考虑", "待定"
 # 标记与要素之间的最大间隔（归一后已去空白，标记紧贴要素最常见）
 _MARKER_WINDOW = 4
 
+# 诊断**并列分隔符**：语气判定遇到它就截断（R11-Z-3）。
+# 真实病历常把并列诊断写在一个字段里（「无高血压，2型糖尿病」），
+# 此前在**去分隔符的整串**上开窗，上一条诊断的「无」会串到下一条要素上 ——
+# 同一条内容，HIS 写成一行还是两行，结论就不同。
+#
+# 注意**不能用空白做分隔符**：中文条款常写成「限用于 2 型糖尿病患者」，
+# 按空白切会把「2 型糖尿病」切碎，条款侧就再也匹配不到该要素了。
+_SEGMENT_BREAK = re.compile(r"[、，,;；。]")
+
 
 @dataclass(frozen=True)
 class ElementHit:
@@ -169,13 +196,29 @@ class ElementHit:
 
 
 def _marker_before(text: str, start: int) -> str:
-    """命中起点之前的窗口文本（用于找否定/疑似标记）。"""
-    return text[max(0, start - _MARKER_WINDOW):start]
+    """命中起点之前的窗口文本（用于找否定/疑似标记）。
+
+    **遇到并列分隔符即截断**（R11-Z-3）：「无高血压，2型糖尿病」里
+    2 型糖尿病之前的窗口是「，」之后的部分（空）→ 不会串到上一条诊断的「无」。
+    """
+    limit = max(0, start - _MARKER_WINDOW)
+    segment_start = limit
+    for i in range(start - 1, limit - 1, -1):
+        if _SEGMENT_BREAK.match(text[i]):
+            segment_start = i + 1
+            break
+    return text[segment_start:start]
 
 
 def _marker_after(text: str, end: int) -> str:
     """命中终点之后的窗口文本（"2型糖尿病?" 这类后置标记）。"""
-    return text[end:end + _MARKER_WINDOW]
+    limit = min(len(text), end + _MARKER_WINDOW)
+    segment_end = limit
+    for i in range(end, limit):
+        if _SEGMENT_BREAK.match(text[i]):
+            segment_end = i
+            break
+    return text[end:segment_end]
 
 
 def match_elements_detailed(
@@ -188,7 +231,14 @@ def match_elements_detailed(
     """
     if not text:
         return []
-    normalized = norm(text)
+    original = str(text)
+    normalized, positions = norm_with_map(original)
+    if not normalized:
+        return []
+    per_code: dict[str, set[str]] = {}
+    order: list[str] = []
+    by_code: dict[str, ScopeElement] = {el.code: el for el in elements}
+
     found: list[tuple[int, int, str, ScopeElement]] = []
     for element in elements:
         for term in element_terms(element):
@@ -201,7 +251,6 @@ def match_elements_detailed(
                 start = normalized.find(needle, start + 1)
     found.sort(key=lambda x: (-(x[1] - x[0]), x[2]))
     taken: list[tuple[int, int]] = []
-    picked: list[ElementHit] = []
     seen_codes: set[str] = set()
     for start, end, _code, element in found:
         if any(not (end <= s or start >= e) for s, e in taken):
@@ -210,16 +259,35 @@ def match_elements_detailed(
         if element.code in seen_codes:
             continue
         seen_codes.add(element.code)
-        before = _marker_before(normalized, start)
-        after = _marker_after(normalized, end)
+        # 标记窗口在**原文**上取（归一位置 → 原文下标）
+        o_start = positions[start]
+        o_end = positions[end - 1] + 1
+        before = _marker_before(original, o_start)
+        after = _marker_after(original, o_end)
         state = "confirmed"
-        if any(marker in before for marker in _SUSPICION_MARKERS):
-            state = "suspected"
-        elif any(marker in after for marker in _SUSPICION_MARKERS):
+        if (any(marker in before for marker in _SUSPICION_MARKERS)
+                or any(marker in after for marker in _SUSPICION_MARKERS)):
             state = "suspected"
         elif any(marker in before for marker in _NEGATION_MARKERS):
             state = "negated"
-        picked.append(ElementHit(element=element, state=state))
+        per_code.setdefault(element.code, set()).add(state)
+        if element.code not in order:
+            order.append(element.code)
+
+    picked: list[ElementHit] = []
+    for code in order:
+        states = per_code[code]
+        if "confirmed" in states and states - {"confirmed"}:
+            # 同一要素语气矛盾（一条否定、一条确认）→ **不确定**，
+            # 由下游按 CR-1「取更不出结论的一侧」处理（R11-Z-3）。
+            state = "suspected"
+        elif "confirmed" in states:
+            state = "confirmed"
+        elif "suspected" in states:
+            state = "suspected"
+        else:
+            state = "negated"
+        picked.append(ElementHit(element=by_code[code], state=state))
     return picked
 
 

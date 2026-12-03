@@ -30,16 +30,23 @@ class SchemaDiff:
     missing_tables: tuple[str, ...] = ()
     missing_columns: dict[str, tuple[str, ...]] = field(default_factory=dict)
     extra_columns: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # 类型 / 可空性漂移（R11-S-12'）：只比列名时，"VARCHAR 改成 Numeric"、
+    # "可空改成 NOT NULL"全都不可见。
+    type_mismatch: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    nullable_mismatch: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
-        return not self.missing_tables and not self.missing_columns
+        return (not self.missing_tables and not self.missing_columns
+                and not self.type_mismatch and not self.nullable_mismatch)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "missing_tables": list(self.missing_tables),
             "missing_columns": {k: list(v) for k, v in self.missing_columns.items()},
             "extra_columns": {k: list(v) for k, v in self.extra_columns.items()},
+            "type_mismatch": {k: list(v) for k, v in self.type_mismatch.items()},
+            "nullable_mismatch": {k: list(v) for k, v in self.nullable_mismatch.items()},
             "ok": self.ok,
         }
 
@@ -66,13 +73,16 @@ def diff_schema(engine: Engine) -> SchemaDiff:
         name for name in Base.metadata.tables if name not in existing_tables))
     missing_columns: dict[str, tuple[str, ...]] = {}
     extra_columns: dict[str, tuple[str, ...]] = {}
+    type_mismatch: dict[str, tuple[str, ...]] = {}
+    nullable_mismatch: dict[str, tuple[str, ...]] = {}
     for name, table in Base.metadata.tables.items():
         if name not in existing_tables:
             continue
         try:
-            actual = {c["name"] for c in inspector.get_columns(name)}
+            actual_cols = {c["name"]: c for c in inspector.get_columns(name)}
         except Exception:  # noqa: BLE001
-            actual = set()
+            actual_cols = {}
+        actual = set(actual_cols)
         wanted = {c.name for c in table.columns}
         miss = tuple(sorted(wanted - actual))
         extra = tuple(sorted(actual - wanted))
@@ -80,10 +90,33 @@ def diff_schema(engine: Engine) -> SchemaDiff:
             missing_columns[name] = miss
         if extra:
             extra_columns[name] = extra
+        # 类型 / 可空性（R11-S-12'）：列名在、但类型或可空性漂移，同样是结构不一致
+        type_diff: list[str] = []
+        nullable_diff: list[str] = []
+        for column in table.columns:
+            if column.name not in actual_cols:
+                continue
+            try:
+                expected_type = column.type.compile(dialect=engine.dialect).upper()
+            except Exception:  # noqa: BLE001
+                continue
+            actual_type = str(actual_cols[column.name].get("type", "")).upper()
+            if actual_type and actual_type != expected_type:
+                type_diff.append(f"{column.name}({actual_type}≠{expected_type})")
+            actual_nullable = bool(actual_cols[column.name].get("nullable", True))
+            if actual_nullable != bool(column.nullable):
+                nullable_diff.append(
+                    f"{column.name}(可空={actual_nullable}≠{bool(column.nullable)})")
+        if type_diff:
+            type_mismatch[name] = tuple(type_diff)
+        if nullable_diff:
+            nullable_mismatch[name] = tuple(nullable_diff)
     return SchemaDiff(
         missing_tables=missing_tables,
         missing_columns=missing_columns,
         extra_columns=extra_columns,
+        type_mismatch=type_mismatch,
+        nullable_mismatch=nullable_mismatch,
     )
 
 

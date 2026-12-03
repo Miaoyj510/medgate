@@ -7,8 +7,8 @@ function scopeLabel(rule) {
   const rel = rule.release || {};
   const scope = rel.scope_type || 'global';
   if (scope === 'global') return '全量';
-  if (scope === 'family') return `按规则族 ${rel.scope_value || ''}`;
-  return `按科室 ${rel.scope_value || ''}`;
+  if (scope === 'family') return `按规则族 ${esc(rel.scope_value || '')}`;
+  return `按科室 ${esc(rel.scope_value || '')}`;
 }
 
 function namespaceChip(ns) {
@@ -40,10 +40,10 @@ export async function renderLedger(main) {
     </div>
 
     <div class="metric-grid">
-      <div class="stat"><div class="stat-label">生效中的生产规则</div><div class="stat-value">${rules.length}</div><div class="stat-note">已确认 + 已发布 + 在生效期内</div></div>
-      <div class="stat"><div class="stat-label">规则命中</div><div class="stat-value">${totalHits}</div><div class="stat-note">FR-RULE-06 命中分布</div></div>
-      <div class="stat"><div class="stat-label">申诉归集</div><div class="stat-value">${totalAppeals}</div><div class="stat-note">按规则号归集（S-7）</div></div>
-      <div class="stat"><div class="stat-label">疑似误报规则</div><div class="stat-value ${(falsePositives.rules || []).length ? 'is-warn' : 'is-ok'}">${(falsePositives.rules || []).length}</div><div class="stat-note">人工驳回率超阈值</div></div>
+      <div class="stat"><div class="stat-label">生效中的生产规则</div><div class="stat-value">${esc(rules.length)}</div><div class="stat-note">已确认 + 已发布 + 在生效期内</div></div>
+      <div class="stat"><div class="stat-label">规则命中</div><div class="stat-value">${esc(totalHits)}</div><div class="stat-note">FR-RULE-06 命中分布</div></div>
+      <div class="stat"><div class="stat-label">申诉归集</div><div class="stat-value">${esc(totalAppeals)}</div><div class="stat-note">按规则号归集（S-7）</div></div>
+      <div class="stat"><div class="stat-label">疑似误报规则</div><div class="stat-value ${(falsePositives.rules || []).length ? 'is-warn' : 'is-ok'}">${esc((falsePositives.rules || []).length)}</div><div class="stat-note">人工驳回率超阈值</div></div>
     </div>
 
     ${(conflicts.conflicts || []).length ? `<div class="card">
@@ -60,7 +60,7 @@ export async function renderLedger(main) {
     <div class="card">
       <div class="panel-head">
         <h2>生产规则集</h2>
-        <span class="sub">${rules.length} 条生效</span>
+        <span class="sub">${esc(rules.length)} 条生效</span>
       </div>
       ${rules.length === 0 ? `<div class="empty">${icon('layers')}<div>还没有已发布的规则。导入候选规则并经三方确认后发布，判定层才会采用。</div></div>` : `
       <div class="table-wrap">
@@ -100,10 +100,10 @@ export async function renderLedger(main) {
           <tbody>
             ${boardRows.map((r) => `<tr>
               <td class="cell-strong mono">${esc(r.rule_code)}</td>
-              <td class="num">${r.hits || 0}</td>
-              <td class="num">${r.appeals || 0}</td>
-              <td class="num">${r.appeals_withdrawn || 0}</td>
-              <td class="num">${r.appeals_upheld || 0}</td>
+              <td class="num">${esc(r.hits || 0)}</td>
+              <td class="num">${esc(r.appeals || 0)}</td>
+              <td class="num">${esc(r.appeals_withdrawn || 0)}</td>
+              <td class="num">${esc(r.appeals_upheld || 0)}</td>
               <td class="num">${r.reject_rate ?? '—'}</td>
               <td>${r.suspected_false_positive ? '<span class="chip chip-advisory">疑似误报</span>' : '<span class="chip chip-ok">正常</span>'}</td>
             </tr>`).join('')}
@@ -123,7 +123,7 @@ export async function renderLedger(main) {
             ${falsePositives.rules.map((r) => `<tr>
               <td class="cell-strong mono">${esc(r.rule_code)}</td>
               <td class="num">${esc(r.reject_rate)}</td>
-              <td class="num">${r.reject}</td><td class="num">${r.agree}</td><td class="num">${r.total}</td>
+              <td class="num">${esc(r.reject)}</td><td class="num">${esc(r.agree)}</td><td class="num">${esc(r.total)}</td>
             </tr>`).join('')}
           </tbody>
         </table>
@@ -144,7 +144,7 @@ function openRollback(ruleCode) {
     <span class="helper">回滚会写入留痕（FR-RULE-04），回滚后该规则不再进入生产规则集。</span>
   </div>`);
   openModal({
-    title: `回滚规则 · ${ruleCode}`,
+    title: `回滚规则 · ${esc(ruleCode)}`,
     body,
     actions: [
       { label: '取消' },

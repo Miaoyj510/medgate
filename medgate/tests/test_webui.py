@@ -140,7 +140,7 @@ def test_case_list_endpoint_returns_expected_shape(client):
     assert body["count"] == 0
     assert body["cases"] == []
 
-    created = client.post("/cases", json=_demo_case())
+    created = client.post("/cases", json=_demo_case(), headers=_headers())
     assert created.status_code == 201
 
     listed = client.get("/cases", headers=_headers()).json()
@@ -155,7 +155,7 @@ def test_case_list_endpoint_returns_expected_shape(client):
 
 def test_case_detail_carries_clue_classification(client):
     """前端要靠 category / group 区分「违规 / 提示 / 候选」，没有就分不出来。"""
-    client.post("/cases", json=_demo_case())
+    client.post("/cases", json=_demo_case(), headers=_headers())
     response = client.get("/cases/WEB-1/detail", headers=_headers())
     assert response.status_code == 200
     detail = response.json()
@@ -217,7 +217,7 @@ def test_production_rules_carry_release_id(client):
 
 def test_read_only_endpoints_do_not_change_case_state(client):
     """列表与详情是**只读**的：连着调几次，案件状态与签核都不应变化。"""
-    client.post("/cases", json=_demo_case())
+    client.post("/cases", json=_demo_case(), headers=_headers())
     before = client.get("/cases/WEB-1/detail", headers=_headers()).json()
     for _ in range(3):
         client.get("/cases", headers=_headers())

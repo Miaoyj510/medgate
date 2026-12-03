@@ -176,7 +176,15 @@ def run_cost_gate(
         #     且此时按药品判定（目录比对照做），否则会漏掉"目录不符"；
         #   · 有医保码但查不到它属于哪套体系（脏数据）
         #     → 这才是"体系不可识别"，必须出线索并计入未判定。
-        if not mapped_code:
+        # 行内已声明类型时**以行内为准**（R11-Z-8）：
+        # 服务项目 / 耗材即使没有 M4 映射，也不能回落成药品行 ——
+        # 此前回落成药品行 → 被查目录 → 报"目录不符"假违规，
+        # 还被跨闸门冲突检测当成"处方里没有这个药"，逼双岗为不存在的冲突各签一次。
+        row_type = str(line.get("mapping_type") or "").strip().lower()
+        if row_type in ("service_item", "consumable"):
+            drug_like = False
+            system_unknown = False
+        elif not mapped_code:
             # 没有医保码：体系无从谈起，编码层已负责报缺失。
             drug_like = True
             system_unknown = False
@@ -332,6 +340,9 @@ def run_cost_gate(
         )
         if scope_elements:
             facts["scope.elements"] = list(scope_elements)
+        # 病例要素**可解析**与否：限定支付范围族的台账 DSL 表达的是"满足条件"，
+        # 要素不可解析时是**未判定**而不是"不满足"（CR-1，R11-Z-2）。
+        facts["scope.resolved"] = bool(scope_elements)
         facts_by_ref[line_ref] = facts
         codes = {c for c in (line.get("local_code"), line.get("code"), mapped_code) if c}
         codes_by_ref[line_ref] = codes

@@ -5,7 +5,7 @@ import { esc, el, state, toast, refresh } from '../app.js';
 
 function rateText(value) {
   if (value === null || value === undefined) return '—';
-  return `${(Number(value) * 100).toFixed(1)}%`;
+  return `${esc((Number(value) * 100).toFixed(1))}%`;
 }
 
 function thresholdRow(check) {
@@ -22,7 +22,7 @@ function thresholdRow(check) {
   return `<div class="threshold-row">
     <span class="t-name">${esc(check.name)}</span>
     <span class="t-target">${esc(check.target || '')}</span>
-    <span class="bar ${cls}"><span style="width:${width}%"></span></span>
+    <span class="bar ${esc(cls)}"><span style="width:${esc(width)}%"></span></span>
     <span class="t-actual">${waived ? '未覆盖' : rateText(value)}</span>
   </div>`;
 }
@@ -33,12 +33,12 @@ export async function renderEvaluation(main) {
   try {
     report = await api.offlineEvaluation();
   } catch (err) {
-    toast(`离线评测失败：${err.message}`, 'error');
+    toast(`离线评测失败：${esc(err.message)}`, 'error');
   }
   try {
     shadow = await api.shadowSummary();
   } catch (err) {
-    toast(`影子汇总失败：${err.message}`, 'error');
+    toast(`影子汇总失败：${esc(err.message)}`, 'error');
   }
   state.evaluation = { report, shadow };
 
@@ -61,7 +61,7 @@ export async function renderEvaluation(main) {
     ${report ? `<div class="metric-grid">
       <div class="stat"><div class="stat-label">批次结论</div>
         <div class="stat-value ${passed ? 'is-ok' : 'is-error'}">${esc(report.verdict || '—')}</div>
-        <div class="stat-note">${hard.length ? `${hard.length} 项硬失败` : '无硬失败'}</div></div>
+        <div class="stat-note">${hard.length ? `${esc(hard.length)} 项硬失败` : '无硬失败'}</div></div>
       <div class="stat"><div class="stat-label">样本数</div><div class="stat-value">${esc(report.sample_count ?? '—')}</div>
         <div class="stat-note">四层对照</div></div>
       <div class="stat"><div class="stat-label">漏报</div><div class="stat-value ${clueLevel.missed_samples ? 'is-error' : 'is-ok'}">${esc(clueLevel.missed_samples ?? 0)}</div>

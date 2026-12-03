@@ -148,6 +148,28 @@ def evaluate_scope(
             case_elements=tuple(sorted(case.codes)),
             reason="诊断映射命中多行，要素归属不唯一（未判定）",
         )
+    # 否定表述 = **确定没有**这个病（R11-Q-4'）：
+    # 条款要求 E-DM-2TYPE、病例明确否认 E-DM-2TYPE → **确定不满足** →
+    # 支付范围不符。此前落到下面的"要素缺失 → 未判定"分支，
+    # 把"确定没有"说成"缺数据"，两处代码与注释三个口径。
+    negated_required = sorted(
+        set(case.negated_codes) & {el.code for el in required}
+    )
+    if negated_required:
+        return ScopeEvaluation(
+            state=SCOPE_NOT_MATCHED,
+            restriction_text=text,
+            required=tuple(el.code for el in required),
+            required_names=tuple(el.name for el in required),
+            missed=tuple(negated_required),
+            case_elements=tuple(sorted(case.codes)),
+            relation=relation,
+            reason=(
+                "病例明确否认要素 " + "、".join(negated_required)
+                + "（确定没有该病）→ 限定条件确定不满足"
+            ),
+        )
+
     if not case.resolvable:
         return ScopeEvaluation(
             state=SCOPE_UNKNOWN,
@@ -165,7 +187,14 @@ def evaluate_scope(
     # 否定表述（「无2型糖尿病」「排除2型糖尿病」）是**确定没有**这个病，
     # 已在 case_elements 里被排除出 codes —— 于是走到下面的 hit/missed
     # 判定，得到"未命中 → 支付范围不符"，那是**确定结论**，方向正确。
-    if case.uncertain:
+    # 疑似表述只影响**与本条款相关**的要素（R11-Z-4）：
+    # 病例里挂着「疑似房颤」，不该把「限用于 2 型糖尿病患者」的**确定命中**
+    # 降级成未判定。此前 `case.uncertain` 是**案件级布尔** ——
+    # 任何一条疑似诊断（与本条款无关）都会拖累整件，多诊断件几乎必然触发。
+    relevant_suspected = sorted(
+        set(case.suspected_codes) & {el.code for el in required}
+    )
+    if relevant_suspected:
         return ScopeEvaluation(
             state=SCOPE_UNKNOWN,
             restriction_text=text,
@@ -174,7 +203,7 @@ def evaluate_scope(
             case_elements=tuple(sorted(case.codes)),
             reason=(
                 "病例诊断存在疑似/待排表述（要素 "
-                + "、".join(sorted(case.suspected_codes))
+                + "、".join(relevant_suspected)
                 + "），其是否成立不确定，未判定（需人工确认）"
             ),
         )

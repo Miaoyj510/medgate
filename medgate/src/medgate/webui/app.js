@@ -69,7 +69,7 @@ export function openModal({ title, body, actions = [] }) {
   const foot = document.getElementById('modal-foot');
   foot.innerHTML = '';
   actions.forEach((action) => {
-    const btn = el(`<button type="button" class="btn ${action.variant || ''}">${esc(action.label)}</button>`);
+    const btn = el(`<button type="button" class="btn ${esc(action.variant || '')}">${esc(action.label)}</button>`);
     btn.addEventListener('click', async () => {
       const keep = await action.onClick?.();
       if (!keep) modal.close();
@@ -105,7 +105,7 @@ function renderIdentity() {
       document.getElementById('identity-btn').setAttribute('aria-expanded', 'false');
       menu.hidden = true;
       renderIdentity();
-      toast(`已切换为 ${acc.actor}（${acc.role}）`, 'ok');
+      toast(`已切换为 ${esc(acc.actor)}（${esc(acc.role)}）`, 'ok');
       refresh();
     });
     menu.appendChild(item);

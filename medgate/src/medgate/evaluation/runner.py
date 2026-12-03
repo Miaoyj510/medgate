@@ -19,8 +19,23 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from ..codes import (
+    CATEGORY_GROUP,
+    GROUP_ADVISORY,
+    GROUP_CANDIDATE,
+)
 from ..orchestration import run_case
 from .synth import EvalSample
+
+# 「提示类不算误报」的**固定白名单**：来自 codes.py 的受控枚举登记，
+# **不由实现自己产出**（R11-Z-7）。
+# 此前豁免集 = 该样本实现产出的所有 group≠"violation" 的类别 ——
+# 一个"狂造非违规线索"的坏实现能给自己开一扇门：造 100 条提示类线索，
+# 评测照样 passed=True，而 precision 跌到 0.04 无人拦截。
+ALLOWED_NON_VIOLATION = frozenset(
+    category for category, group in CATEGORY_GROUP.items()
+    if group in (GROUP_ADVISORY, GROUP_CANDIDATE)
+)
 
 # 依据可定位（PRD HB-4：quote / source_ref / version_triple 缺一即不可定位）
 _REQUIRED_EVIDENCE = ("quote", "source_ref", "version_triple")
@@ -42,6 +57,7 @@ class SampleOutcome:
     false_positive: tuple[str, ...] = ()  # 不该报却报（误报）
     blocked_expected: bool = False
     blocked_actual: bool = False
+    expect_max_non_violation: int | None = None   # 负样本：允许的提示/候选类线索上限
     undetermined_expected: bool = False
     undetermined_actual: bool = False
     evidence_complete: bool = True
@@ -50,6 +66,7 @@ class SampleOutcome:
     cross_gate_violation: bool = False  # 越权召回（跨闸门）
     needs_human: bool = False
     execution_failed: bool = False   # 判定层抛异常 / 无法执行
+    non_violation_clues: int = 0     # 负样本上被豁免的提示 / 候选类线索数
     notes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -71,6 +88,7 @@ class SampleOutcome:
             "cross_gate_violation": self.cross_gate_violation,
             "needs_human": self.needs_human,
             "execution_failed": self.execution_failed,
+            "non_violation_clues": self.non_violation_clues,
             "notes": list(self.notes),
         }
 
@@ -102,6 +120,7 @@ def evaluate_sample(
         expected_categories=expected,
         blocked_expected=bool(expectation.get("expect_blocked")),
         undetermined_expected=bool(expectation.get("expect_undetermined")),
+        expect_max_non_violation=expectation.get("expect_max_non_violation"),
     )
     try:
         result = run_case(dict(sample.case), session=session)
@@ -119,11 +138,18 @@ def evaluate_sample(
     # 提示类不是违规认定。此前负样本的期望写成"一条线索都不出"，
     # 于是说明书提示被算成误报（R10 前端交付时发现）。
     allowed = set(expected)
+    non_violation_actual = 0
     if expectation.get("expect_no_violation"):
-        allowed |= {
-            clue.get("category") for clue in result.clues
-            if (clue.get("group") or "") != "violation"
-        }
+        for clue in result.clues:
+            category = clue.get("category")
+            group = clue.get("group")
+            # 缺 group 的线索**不豁免**（视为违规类）：分组缺失本身就不该放行
+            if not group or group not in (GROUP_ADVISORY, GROUP_CANDIDATE):
+                continue
+            if category in ALLOWED_NON_VIOLATION:
+                allowed.add(category)
+                non_violation_actual += 1
+    outcome.non_violation_clues = non_violation_actual
     outcome.false_positive = tuple(c for c in actual if c not in allowed)
     outcome.blocked_actual = result.status == "blocked"
     outcome.needs_human = result.status in ("needs_human", "degraded")
@@ -177,6 +203,14 @@ def run_offline_evaluation(
     ]
     evidence_bad = [o for o in outcomes if not o.evidence_complete]
     execution_failed = [o for o in outcomes if o.execution_failed]
+    # 负样本上的非违规线索**超量**（R11-Z-7）：白名单豁免不等于无限豁免。
+    # 金标按"该病例按说明书应产生几条提示类线索"给出上限，
+    # 坏实现狂造提示类线索会被这条卡住。
+    over_exempt = [
+        o for o in outcomes
+        if o.expect_max_non_violation is not None
+        and o.non_violation_clues > o.expect_max_non_violation
+    ]
 
     expected_total = sum(len(o.expected_categories) for o in outcomes)
     actual_total = sum(len(o.actual_categories) for o in outcomes)
@@ -196,6 +230,10 @@ def run_offline_evaluation(
     # 不能算"没问题"，也不能悄悄当通过。
     if execution_failed:
         hard_failures.append(f"判定层执行失败 {len(execution_failed)} 例")
+    if over_exempt:
+        hard_failures.append(
+            f"负样本产出的非违规线索超量 {len(over_exempt)} 例"
+            f"（豁免白名单不是无限豁免）")
     # 漏报 / 误报 / 阻断与未判定判错：**同样是失败**。
     # 此前这四类只进明细与 by_layer，不进 passed——
     # 于是"实现一条线索都不出"也能拿到 passed=True，
@@ -264,9 +302,13 @@ def run_offline_evaluation(
     for outcome in outcomes:
         item = by_layer.setdefault(outcome.layer, {"samples": 0, "passed": 0})
         item["samples"] += 1
+        # 分层读数也要看崩溃与幻觉（R11-S-1'）：
+        # 执行失败的样本早返回，missed=() → 此前被计成"通过样本"。
         if not (outcome.missed or outcome.false_positive
                 or outcome.blocked_expected != outcome.blocked_actual
-                or outcome.undetermined_expected != outcome.undetermined_actual):
+                or outcome.undetermined_expected != outcome.undetermined_actual
+                or outcome.execution_failed or outcome.hallucination
+                or outcome.cross_gate_violation or not outcome.version_correct):
             item["passed"] += 1
 
     failures = [
@@ -294,8 +336,11 @@ def run_offline_evaluation(
             "precision": round(
                 matched_total / actual_total, 4) if actual_total else None,
             # 漏报率：应报未报的比例（分母 = 金标期望数）
+            # 分子分母同量纲（R11-S-2'）：此前用"漏报**样本**数 / 期望**线索**数"，
+            # 恒等式"准确率 + 漏报率 = 1"被破坏。
             "miss_rate": round(
-                len(missed) / expected_total, 4) if expected_total else None,
+                sum(len(o.missed) for o in outcomes) / expected_total, 4
+            ) if expected_total else None,
             "missed_samples": len(missed),
             "false_positive_samples": len(false_positive),
             "evidence_locatable_rate": None if evidence_ok_rate is None

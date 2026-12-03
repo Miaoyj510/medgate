@@ -640,23 +640,29 @@ def test_r10b6_gold_report_distinguishes_never_applied():
 
 def test_r10b7_api_requires_a_credential(api_client):
     """B-7①：只带 X-Actor 不带凭据 → 401（此前明文头即可冒名）。"""
-    response = api_client.post(
-        "/cases", json={"case_id": "B7-1", "region": "江西-南昌",
-                        "service_date": "2026-03-14", "lines": []})
-    assert response.status_code == 201
-    case_id = response.json()["case_id"]
     signed = api_client.post(
-        f"/cases/{case_id}/sign",
+        "/cases/B7-1/sign",
         json={"gate": "cost", "conclusion": "agree", "reason": "冒名"},
         headers={"X-Actor": quote("李医保")})
     assert signed.status_code == 401
+
+
+def test_r10b7_write_endpoints_require_a_credential(api_client):
+    """R11-Z-10：受理与抽取（会写库 / 会出域）必须带凭据。"""
+    payload = {"case_id": "B7-1w", "region": "江西-南昌",
+               "service_date": "2026-03-14", "lines": []}
+    assert api_client.post("/cases", json=payload).status_code == 401
+    assert api_client.post("/intake/extract",
+                           json={"raw_material": "阿莫西林胶囊"}).status_code == 401
 
 
 def test_r10b7_credential_and_declared_actor_must_match(api_client):
     """B-7①：令牌与 X-Actor 不一致 → 403。"""
     response = api_client.post(
         "/cases", json={"case_id": "B7-2", "region": "江西-南昌",
-                        "service_date": "2026-03-14", "lines": []})
+                        "service_date": "2026-03-14", "lines": []},
+        headers={"X-Actor": quote("李医保"), "X-Token": COST_TOKEN})
+    assert response.status_code == 201
     case_id = response.json()["case_id"]
     signed = api_client.post(
         f"/cases/{case_id}/sign",
@@ -750,12 +756,15 @@ def test_r10b13_blocked_case_is_still_recorded(api_client):
                           "name": "阿莫西林胶囊", "spec": "0.25g",
                           "price": 0.35, "unit": "粒"}],
                "prescriptions": []}
-    response = api_client.post("/cases", json=payload)
+    response = api_client.post("/cases", json=payload,
+                               headers={"X-Actor": quote("李医保"),
+                                        "X-Token": "fr10-token-li-yibao"})
     assert response.status_code == 409
     detail = response.json()["detail"]
     assert detail["code"] == "BLOCKED"
     assert detail["persist"]["committed"] is True
-    stored = api_client.get("/cases/B13-1")
+    stored = api_client.get("/cases/B13-1", headers={
+        "X-Actor": quote("李医保"), "X-Token": "fr10-token-li-yibao"})
     assert stored.status_code == 200
     assert stored.json()["status"] == "BLOCKED"
     trail = api_client.get("/cases/B13-1/audit").json()

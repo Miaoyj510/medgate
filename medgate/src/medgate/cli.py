@@ -456,6 +456,15 @@ def _cmd_rules_release(args: argparse.Namespace) -> int:
             print(f"生效日期无法解析：{args.effective_from!r}", file=sys.stderr)
             return 2
     with session_scope() as session:
+        from .orchestration.signoff import actor_roles
+
+        # 发布权校验与 API 走**同一条规则**（R11-Q-2'）：
+        # CLI 属受信任运维面，但"谁能发布规则"仍按资格表判定。
+        roles = actor_roles(session, args.released_by) if args.released_by else []
+        if not roles:
+            print(f"发布人「{args.released_by or ''}」未登记资格，"
+                  "无法发布规则（须先 register-signer）", file=sys.stderr)
+            return 1
         result = release_rule(
             session,
             rule_code=args.rule_code,
@@ -465,6 +474,7 @@ def _cmd_rules_release(args: argparse.Namespace) -> int:
             effective_from=effective_from,
             released_by=args.released_by,
             version=args.version,
+            actor_roles=roles,
         )
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -524,10 +534,17 @@ def _cmd_register_credential(args: argparse.Namespace) -> int:
     """给账户签发接口令牌（R10-B7：身份必须有凭据）。
 
     令牌只存 sha256 哈希；明文只在这一次输出，丢了就重新签发。
+
+    **自定令牌必须足够长**（R11-S-10'）：sha256 无盐，短令牌能被字典秒级还原
+    （评审方用 6 词字典就命中了种子令牌）。默认走随机生成；自定时至少 20 字符。
     """
-    from .auth import issue_token, register_credential
+    from .auth import MIN_TOKEN_LENGTH, issue_token, register_credential
 
     token = args.token or issue_token()
+    if len(token) < MIN_TOKEN_LENGTH:
+        print(f"令牌至少 {MIN_TOKEN_LENGTH} 个字符（短令牌可被字典秒级还原）；"
+              "建议不传 --token，由系统随机生成", file=sys.stderr)
+        return 1
     with session_scope() as session:
         result = register_credential(
             session, args.actor, token,
@@ -542,6 +559,17 @@ def _cmd_register_credential(args: argparse.Namespace) -> int:
         print(f"账户：{args.actor}")
         print(f"令牌：{token}")
         print("（请只在这次保存；库里只存哈希，丢了只能重新签发）")
+    return 0
+
+
+def _cmd_revoke_credential(args: argparse.Namespace) -> int:
+    """吊销某账户的全部令牌（R11-S-9'：此前 revoke_credentials 零调用点）。"""
+    from .auth import revoke_credentials
+
+    with session_scope() as session:
+        count = revoke_credentials(session, args.actor)
+        session.commit()
+    print(f"已吊销 {count} 枚令牌：{args.actor}")
     return 0
 
 
@@ -828,7 +856,8 @@ def build_parser() -> argparse.ArgumentParser:
                    choices=["global", "family", "dept"])
     p.add_argument("--scope-value", default=None)
     p.add_argument("--effective-from", default=None, help="默认取候选规则自身生效日")
-    p.add_argument("--released-by", default=None)
+    p.add_argument("--released-by", required=True,
+                   help="发布人（须在资格表登记「规则维护岗」）")
     p.add_argument("--version", default=None)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=_cmd_rules_release)
@@ -850,6 +879,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--label", default=None)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=_cmd_register_credential)
+
+    p = sub.add_parser("revoke-credential", help="吊销某账户的全部令牌")
+    p.add_argument("--actor", required=True)
+    p.set_defaults(func=_cmd_revoke_credential)
 
     p = sub.add_parser("import-credentials", help="导入接口凭据（仅限试点与演示）")
     p.add_argument("--file", required=True)

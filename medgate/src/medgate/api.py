@@ -18,10 +18,11 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from sqlalchemy import select
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -99,7 +100,9 @@ class SignIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     gate: str = Field(..., description="cost / drug / cross")
-    conclusion: str = Field(..., description="agree / reject / escalate")
+    # **值域受控**（R11-Z-6）：此前只是 description，任何字符串都能进库层，
+    # 而库层的 if/elif 会把"非 reject / 非 escalate"一律算成**已认可**。
+    conclusion: Literal["agree", "reject", "escalate"] = Field(..., description="签核结论")
     reason: str = Field(..., min_length=1, description="签核理由（必填，HB-11）")
     covers: list[str] | None = None
 
@@ -405,7 +408,13 @@ def create_app() -> FastAPI:
     # ---------- 受理与要素抽取（增量 1.19）----------
 
     @app.post("/intake/extract")
-    def intake_extract(payload: ExtractIn, session: Session = Depends(get_session)):
+    def intake_extract(payload: ExtractIn, identity: dict = Depends(resolve_actor),
+                       session: Session = Depends(get_session)):
+        """只做要素抽取，不做判定。
+
+        **必须带身份**（R11-Z-10）：这个端点会把材料送进大模型（出域），
+        无凭据即可调用 = 任何人借我们的云端 Key 烧钱并把内容发出去。
+        """
         """只做要素抽取，不做判定。
 
         受理页（P1）要先给人看"抽到了哪些要素、哪些没抽到"，
@@ -426,6 +435,7 @@ def create_app() -> FastAPI:
 
     @app.get("/cases")
     def list_cases_endpoint(status: str | None = None, limit: int = 100,
+                           identity: dict = Depends(resolve_actor),
                            session: Session = Depends(get_session)):
         """案件列表（演示工作台用；只读）。"""
         from .orchestration.signoff import list_cases
@@ -434,7 +444,8 @@ def create_app() -> FastAPI:
         return {"count": len(rows), "cases": rows}
 
     @app.get("/cases/{case_id}/detail")
-    def case_detail_endpoint(case_id: str, session: Session = Depends(get_session)):
+    def case_detail_endpoint(case_id: str, identity: dict = Depends(resolve_actor),
+                             session: Session = Depends(get_session)):
         """案件完整详情（演示工作台用；只读，线索取自受理时固化的 handoff 快照）。"""
         from .orchestration.signoff import case_detail
 
@@ -446,9 +457,30 @@ def create_app() -> FastAPI:
 
     @app.post("/cases", status_code=201)
     def create_case(payload: CaseIn, response: Response,
+                    identity: dict = Depends(resolve_actor),
                     session: Session = Depends(get_session)):
+        """受理一件案件。
+
+        **必须带身份**（R11-Z-10）：受理会写卷宗与审计，无凭据可写库。
+        另外**同一 case_id 不允许重提**（R11-Z-10）：重提会把已受理的
+        卷宗与线索集覆盖掉，直接污染后续签核快照与证据包第一层；
+        需要重新核对的走 `POST /cases/{case_id}/reopen`（留痕）。
+        """
         from .orchestration import run_case
         from .orchestration.signoff import open_case
+
+        from .models import CaseRecord
+
+        exists = session.scalars(
+            select(CaseRecord).where(CaseRecord.case_id == payload.case_id)
+        ).first()
+        if exists is not None:
+            raise HTTPException(status_code=409, detail={
+                "code": "CASE_EXISTS",
+                "reason": (f"案件 {payload.case_id} 已受理；重复提交会覆盖卷宗与"
+                           "签核快照，如需重新核对请走 POST /cases/"
+                           f"{payload.case_id}/reopen"),
+            })
 
         case = payload.model_dump()
         # 未声明字段**不混进**案件本体（R10-S20）：此前 `case.update(model_extra)`
@@ -470,11 +502,16 @@ def create_app() -> FastAPI:
             # 仍然是 true —— 调用方以为已挂卷，后续签核 / 申诉却"案件不存在"。
             # 现在先把事务提交，再返回 409；`persist` 如实反映提交结果。
             session.commit()
-            body["persist"] = {
-                **opened,
-                "committed": True,
-                "note": "硬阻断件已入卷留痕（PRD 8.11），但不进入双岗签核流程",
-            }
+            if opened.get("ok"):
+                body["persist"] = {
+                    **opened,
+                    "committed": True,
+                    "note": "硬阻断件已入卷留痕（PRD 8.11），但不进入双岗签核流程",
+                }
+            else:
+                # open_case 早退（已有签核记录等）→ **本次没有写任何行**，
+                # 不能带 committed / note（否则声称"已入卷"而实际未写，R11-S-15'）
+                body["persist"] = dict(opened)
             raise HTTPException(status_code=409, detail={
                 "code": "BLOCKED", "hard_blocks": list(result.hard_blocks),
                 "result": body, "persist": body["persist"],
@@ -485,7 +522,8 @@ def create_app() -> FastAPI:
         return body
 
     @app.get("/cases/{case_id}")
-    def get_case(case_id: str, session: Session = Depends(get_session)):
+    def get_case(case_id: str, identity: dict = Depends(resolve_actor),
+                 session: Session = Depends(get_session)):
         from .orchestration.signoff import case_status
 
         status = case_status(session, case_id)
@@ -629,7 +667,8 @@ def create_app() -> FastAPI:
         return _gate_response(result)
 
     @app.get("/appeals/{appeal_id}")
-    def get_appeal(appeal_id: int, session: Session = Depends(get_session)):
+    def get_appeal(appeal_id: int, identity: dict = Depends(resolve_actor),
+                   session: Session = Depends(get_session)):
         from .orchestration.appeal import appeal_status
 
         status = appeal_status(session, appeal_id)
@@ -702,6 +741,7 @@ def create_app() -> FastAPI:
             effective_from=effective_from,
             released_by=identity["actor"],
             version=payload.version,
+            actor_roles=list(identity["roles"]),
         )
         return _gate_response(result)
 
@@ -736,7 +776,9 @@ def create_app() -> FastAPI:
             session, threshold=threshold, min_samples=min_samples)}
 
     @app.post("/shadow/run")
-    def shadow_run(payload: CaseIn, session: Session = Depends(get_session)):
+    def shadow_run(payload: CaseIn, identity: dict = Depends(resolve_actor),
+                   session: Session = Depends(get_session)):
+        """影子运行一次。**必须带身份**：它会写命中记录（RuleHit）。"""
         """影子运行一次（只记录命中，不干预判定）。"""
         from .evaluation import run_shadow
 

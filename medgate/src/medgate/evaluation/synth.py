@@ -236,8 +236,9 @@ def build_evaluation_set(
             # → 该条目记未判定（FR-COST-05「未判定条目数及逐条原因」），
             # 但已出的线索仍要保留。口径已登记为待确认项。
             "expect_undetermined": True,
-            "note": ("明细药品不在目录（目录不符），且无院内码与医保码（信息缺失）；"
-                     "其余四项无法对照 → 记未判定"),
+            "note": ("目录存在性对照已完成（结论=目录不符）、编码对照已完成"
+                     "（结论=信息缺失）；甲乙类 / 支付范围 / 限价三项因无目录条目"
+                     "无从对照 → 该条目记未判定"),
         },
         tags=(TAG_C1, TAG_C3),
     ))
@@ -263,46 +264,53 @@ def build_evaluation_set(
     ))
 
     # --- C5 负样本：完全合规 ---
+    clean_case = _case(
+        region, service_date,
+        case_id="EVAL-C5-CLEAN",
+        lines=[{"line_ref": "L1", "local_code": "XY0003", "name": "地高辛片",
+                "spec": "0.25mg", "price": 0.20, "unit": "片"}],
+        diagnoses=[{"name": "心力衰竭"}],
+    )
     samples.append(EvalSample(
         sample_id=_next_id("L5"),
         layer=LAYER_L3,
-        case=_case(
-            region, service_date,
-            case_id="EVAL-C5-CLEAN",
-            lines=[{"line_ref": "L1", "local_code": "XY0003", "name": "地高辛片",
-                    "spec": "0.25mg", "price": 0.20, "unit": "片"}],
-            diagnoses=[{"name": "心力衰竭"}],
-        ),
+        case=clean_case,
         expectation={
             "expect_clue_categories": [],
             # 合规样本**允许**出提示类线索（黑框警告是提示，不是违规认定）：
             # PRD 把线索分成违规 / 提示 / 候选三组（R5-S2），
             # 负样本的期望是"不出**违规类**线索"，不是"一条都不出"。
             "expect_no_violation": True,
+            # 但豁免**有上限**：地高辛说明书没有黑框警告 → 提示类线索上限为 0。
+            # 上限来自说明书数据，不是实现跑出来的（R11-Z-7）。
+            "expect_max_non_violation": _expected_advisory_count(session, clean_case),
             "expect_no_clue": True,
             "expect_blocked": False,
             "expect_undetermined": False,
-            "note": "合规样本不应出违规类线索（提示类允许）",
+            "note": "合规样本不应出违规类线索（提示类允许，但有上限）",
         },
         tags=(TAG_C5,),
     ))
 
     # --- C5 空样本：信息缺失 → 未判定，而不是"没问题" ---
+    empty_case = _case(
+        region, service_date,
+        case_id="EVAL-C5-EMPTY",
+        prescriptions=[{"rx_ref": "RX1", "name": "二甲双胍缓释片",
+                        "dosage_form": "片剂", "spec": "0.5g",
+                        "dose": 500, "dose_unit": "mg", "dose_basis": "daily"}],
+        allergies=None,
+    )
     samples.append(EvalSample(
         sample_id=_next_id("L5"),
         layer=LAYER_L4,
-        case=_case(
-            region, service_date,
-            case_id="EVAL-C5-EMPTY",
-            prescriptions=[{"rx_ref": "RX1", "name": "二甲双胍缓释片",
-                            "dosage_form": "片剂", "spec": "0.5g",
-                            "dose": 500, "dose_unit": "mg", "dose_basis": "daily"}],
-            allergies=None,
-        ),
+        case=empty_case,
         expectation={
             "expect_clue_categories": [],
             # 同上：提示类线索允许出现，"未判定"指的是**过敏史维度**没数据
             "expect_no_violation": True,
+            # 二甲双胍说明书有黑框警告 → 提示类线索上限为 1（数据推导，非实现输出）
+            "expect_max_non_violation": _expected_advisory_count(session, empty_case),
             "expect_no_clue": True,
             "expect_blocked": False,
             "expect_undetermined": True,
@@ -349,6 +357,29 @@ def _priced_entries_with_unit(session: Session) -> dict[int, tuple[Any, str]]:
     for row in rows:
         out.setdefault(row.catalog_entry_id, (row.limit_price, row.unit or ""))
     return out
+
+
+def _expected_advisory_count(session: Session, case: dict[str, Any]) -> int:
+    """该病例按**说明书数据**应产生的提示类线索数（有黑框警告的处方数）。
+
+    负样本的金标必须声明"最多允许几条提示类线索"（R11-Z-7）：
+    否则一个坏实现狂造提示类线索也能自证豁免 —— 评测门在负样本维度上
+    永远通过。数字来自说明书数据，不是实现跑出来的。
+    """
+    from ..models import DrugLabel
+
+    names = {
+        str(rx.get("name") or "").strip()
+        for rx in (case.get("prescriptions") or [])
+    }
+    names.discard("")
+    if not names:
+        return 0
+    count = 0
+    for label in session.scalars(select(DrugLabel)).all():
+        if (label.boxed_warning or "").strip() and label.generic_name in names:
+            count += 1
+    return count
 
 
 def _other_element(index, required: list[str]) -> str | None:

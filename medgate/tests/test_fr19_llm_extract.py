@@ -371,11 +371,26 @@ def test_missing_elements_go_to_governance_backlog(session):
 # ------------------------------------------------------------ HTTP 服务面
 
 
+def _hdr(actor: str = "李医保") -> dict[str, str]:
+    """接口凭据（R11-Z-10：写端点必须带身份）。"""
+    from urllib.parse import quote
+
+    return {"X-Actor": quote(actor), "X-Token": "fr19-token-li-yibao"}
+
+
 @pytest.fixture()
 def client(session):
     from fastapi.testclient import TestClient
 
     from medgate.api import create_app
+    from medgate.auth import register_credential
+    from medgate.orchestration.signoff import register_signer
+
+    # 写端点现在必须带凭据（R11-Z-10）
+    with db.session_scope() as s:
+        register_signer(s, "李医保", "医保办审核员")
+        register_credential(s, "李医保", "fr19-token-li-yibao")
+        s.commit()
 
     with TestClient(create_app()) as test_client:
         yield test_client
@@ -387,7 +402,7 @@ def test_intake_endpoint_returns_extraction_and_missing_list(client, monkeypatch
 
     payload = _json(drugs=[{"name": "阿莫西林胶囊", "quote": "阿莫西林胶囊"}])
     monkeypatch.setattr(intake_mod, "get_client", lambda: FakeClient(payload, payload))
-    response = client.post("/intake/extract", json={
+    response = client.post("/intake/extract", headers=_hdr(), json={
         "raw_material": "阿莫西林胶囊 0.5g 口服",
     })
     assert response.status_code == 200
@@ -411,7 +426,7 @@ def test_case_endpoint_accepts_raw_material(client, monkeypatch):
     monkeypatch.setattr(intake_mod, "get_client", lambda: FakeClient(payload))
     case = _case()
     case["raw_material"] = "阿莫西林胶囊 0.5g 口服 每日三次"
-    response = client.post("/cases", json=case)
+    response = client.post("/cases", headers=_hdr(), json=case)
     assert response.status_code in (200, 201, 202)
     body = response.json()
     assert body["intake"]["extraction"]["status"] == "ok"

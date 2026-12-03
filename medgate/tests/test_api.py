@@ -103,7 +103,7 @@ def _case():
 
 def _post_case(client):
     payload = _case()
-    response = client.post("/cases", json=payload)
+    response = client.post("/cases", json=payload, headers=_hdr(COST_ACTOR))
     assert response.status_code == 201, response.text
     return payload["case_id"], response.json()
 
@@ -235,7 +235,7 @@ def test_create_case_persists_and_carries_disclaimer(client):
 def test_case_blocked_by_declared_version_is_409(client):
     payload = _case()
     payload["declared_catalog_version"] = "NRDL-2024"
-    response = client.post("/cases", json=payload)
+    response = client.post("/cases", json=payload, headers=_hdr(COST_ACTOR))
     assert response.status_code == 409
     detail = response.json()["detail"]
     assert detail["code"] == "BLOCKED"
@@ -350,7 +350,7 @@ def test_appeal_flow_over_http(client):
                           json={"decision": "撤销线索", "reason": "临床必要性成立"},
                           headers=_hdr(REVIEW_ACTOR))
     assert decided.status_code == 200, decided.text
-    status = client.get(f"/appeals/{appeal_id}").json()
+    status = client.get(f"/appeals/{appeal_id}", headers=_hdr(REVIEW_ACTOR)).json()
     assert status["status"] == "decided"
     assert status["snapshot_id"]
 

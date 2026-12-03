@@ -45,6 +45,7 @@ from ..codes import (
     ROLE_COST_REVIEWER,
     ROLE_RULE_MAINTAINER,
     SIGNOFF_AGREE,
+    SIGNOFF_CONCLUSIONS,
     SIGNOFF_ESCALATE,
     SIGNOFF_REJECT,
 )
@@ -413,6 +414,20 @@ def sign(
         session.flush()
         return {"ok": False, "status": record.status, "reason": reason_text,
                 "hard_block": "STATE"}
+
+    # --- 签核结论值域（R11-Z-6）---
+    # 此前 if/elif 精确匹配 reject / escalate，**其余任意字符串走 else 计为已签** ——
+    # HTTP 传 "ESCALATE"（大写）也能被算成认可。接口层与库层必须是同一条规则。
+    if conclusion not in SIGNOFF_CONCLUSIONS:
+        _audit(session, case_id, "human.gate.denied", {
+            "gate": gate, "actor": actor, "conclusion": conclusion,
+            "reason": "签核结论取值非法", "hard_block": HB_SIGNOFF_FIELDS,
+        })
+        session.flush()
+        return {"ok": False, "status": record.status,
+                "reason": (f"签核结论只能是 {'/'.join(SIGNOFF_CONCLUSIONS)}，"
+                           f"收到 {conclusion!r}"),
+                "hard_block": HB_SIGNOFF_FIELDS}
 
     # --- 闸门与角色（HB-9）---
     if gate in GATE_ROLE:
@@ -904,7 +919,12 @@ def can_archive(session: Session, case_id: str) -> dict[str, Any]:
             SignoffRecord.round == round_no,
         )
     ).all()
-    signed_gates = {row.gate for row in signoffs}
+    # 闸①只认**认可 / 免除**的签核（R11-Z-5）：
+    # escalate（升级但不放行，DG-9）此前也被算进"已签"，
+    # 于是"用药侧升级 → 申诉维持 → G2_UPHELD → 归档"这条路径能让
+    # 用药侧从未认可的案件归档。
+    signed_gates = {row.gate for row in signoffs
+                    if row.conclusion in _SIGNED_CONCLUSIONS}
     signed_cross = {row.role for row in signoffs if row.gate == CROSS_GATE}
 
     missing_gates = [g for g in (GATE_COST, GATE_DRUG) if g not in signed_gates]

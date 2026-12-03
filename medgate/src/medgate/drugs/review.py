@@ -707,7 +707,16 @@ def evaluate_prescription(
                     and set(idx.ancestors(el.code)) & set(case.direct_codes)
                 ]
                 hit = required_codes & set(case.codes)
-                if coarser and not hit:
+                # 疑似表述只影响**与本药适应症相关**的要素（R11-Z-4）：
+                # 用药侧此前完全不看 uncertain，两闸对同一不确定性处置相反。
+                relevant_suspected = sorted(set(case.suspected_codes) & required_codes)
+                if relevant_suspected:
+                    states["indication"] = IND_UNKNOWN
+                    reasons.append(
+                        "适应症要素存在疑似/待排表述（"
+                        + "、".join(relevant_suspected)
+                        + "），未判定（需药师确认）")
+                elif coarser and not hit:
                     # 病例诊断比说明书适应症更粗 → 粒度不足，未判定（R6-Q4②）
                     states["indication"] = IND_UNKNOWN
                     reasons.append("病例诊断粒度不足以判断适应症相关性，未判定")

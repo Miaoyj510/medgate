@@ -27,7 +27,7 @@ const STATUS_META = {
 
 function statusChip(status) {
   const meta = STATUS_META[status] || { label: status || '—', chip: 'chip-neutral' };
-  return `<span class="chip ${meta.chip}">${esc(meta.label)}</span>`;
+  return `<span class="chip ${esc(meta.chip)}">${esc(meta.label)}</span>`;
 }
 
 /* ------------------------------------------------------------ 数据 */
@@ -49,14 +49,17 @@ function renderList() {
   const keyword = state.caseFilter.trim().toLowerCase();
   const rows = state.cases.filter((c) => {
     if (!keyword) return true;
-    return `${c.case_id} ${c.region || ''} ${c.catalog_version || ''} ${c.status || ''}`
-      .toLowerCase().includes(keyword);
+    // 用数组拼接而不是模板字面量：这里是**搜索键**不是 HTML，
+    // 走模板字面量会让"所有插值都要转义"的口径变模糊。
+    const haystack = [c.case_id, c.region, c.catalog_version, c.status]
+      .map((v) => String(v ?? '')).join(' ').toLowerCase();
+    return haystack.includes(keyword);
   });
 
   host.innerHTML = `
     <div class="card" style="flex:1; display:flex; flex-direction:column; min-height:0;">
       <div class="panel-head">
-        <h2>案件 <span class="sub">${rows.length} / ${state.cases.length}</span></h2>
+        <h2>案件 <span class="sub">${esc(rows.length)} / ${esc(state.cases.length)}</span></h2>
         <button type="button" class="btn btn-sm" id="btn-new-case">${icon('plus', 'icon icon-sm')}受理示例件</button>
       </div>
       <div class="wb-toolbar">
@@ -79,11 +82,11 @@ function renderList() {
                 <td class="cell-strong">${esc(c.case_id)}</td>
                 <td>${statusChip(c.status)}</td>
                 <td class="num">
-                  <span class="chip chip-violation">${c.violation_count}</span>
-                  <span class="chip chip-advisory">${c.advisory_count}</span>
-                  <span class="chip chip-candidate">${c.candidate_count}</span>
+                  <span class="chip chip-violation">${esc(c.violation_count)}</span>
+                  <span class="chip chip-advisory">${esc(c.advisory_count)}</span>
+                  <span class="chip chip-candidate">${esc(c.candidate_count)}</span>
                 </td>
-                <td class="num">${c.conflict_count || 0}</td>
+                <td class="num">${esc(c.conflict_count || 0)}</td>
               </tr>`).join('')}
           </tbody>
         </table>`}
@@ -162,7 +165,7 @@ function renderDetail() {
         <div class="cov"><div class="cov-label">用药侧 未判定</div>
           <div class="cov-value">${drugCov.undetermined_prescriptions ?? 0}</div></div>
         <div class="cov"><div class="cov-label">线索</div>
-          <div class="cov-value">${refs.length}<small> / ${coverage.total_lines ?? 0} 条明细</small></div></div>
+          <div class="cov-value">${esc(refs.length)}<small> / ${coverage.total_lines ?? 0} 条明细</small></div></div>
       </div>
 
       ${conflicts.length ? `<div class="conflict-list">
@@ -202,7 +205,7 @@ function clueCard(ref) {
 
   return `<article class="clue is-${esc(ref.group || 'neutral')}">
     <header class="clue-head">
-      <span class="chip ${group.chip}">${esc(ref.category || group.label)}</span>
+      <span class="chip ${esc(group.chip)}">${esc(ref.category || group.label)}</span>
       <span class="chip chip-outline">${esc(ref.subject_type || '')}:${esc(ref.subject_ref || '')}</span>
       <span class="rule-id mono" title="规则编号（HB-4 四要素之一）">${esc(ref.rule_id || '—')}</span>
     </header>
@@ -277,7 +280,7 @@ function renderSide() {
     </div>
 
     <div class="card">
-      <div class="panel-head"><h2>申诉回环</h2><span class="sub">${appeals.length} 条</span></div>
+      <div class="panel-head"><h2>申诉回环</h2><span class="sub">${esc(appeals.length)} 条</span></div>
       ${appeals.length === 0 ? `<div class="empty" style="padding:20px">${icon('scale')}<div>本件暂无申诉</div></div>`
         : appeals.map((a) => `<div class="appeal-item">
             <div class="appeal-head">
@@ -351,7 +354,7 @@ async function openSign(gate, conclusion) {
     : conclusion === 'escalate'
       ? '升级给上级，但**不放行**（DG-9）：另一方签完也不会自动归档。'
       : '认可本闸门线索；双岗齐备且跨闸门冲突已裁决后才能归档。';
-  reasonModal(`签核 · ${labels[conclusion]}`, {
+  reasonModal(`签核 · ${esc(labels[conclusion])}`, {
     hint,
     variant: conclusion === 'reject' ? 'btn-danger' : 'btn-primary',
     onSubmit: async (reason) => {
@@ -381,7 +384,7 @@ function openAppeal(clueId) {
     </select>
   </div>`);
   openModal({
-    title: `对线索发起申诉 · ${clueId}`,
+    title: `对线索发起申诉 · ${esc(clueId)}`,
     body,
     actions: [
       { label: '取消' },

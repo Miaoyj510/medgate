@@ -84,6 +84,10 @@ def import_credentials(path: str | Path, session: Session) -> ImportReport:
     return report
 
 
+# 自定令牌的最小长度（R11-S-10'）：sha256 无盐，短令牌能被字典秒级还原。
+MIN_TOKEN_LENGTH = 20
+
+
 def hash_token(token: str) -> str:
     """令牌 → sha256 十六进制（库里不存明文）。"""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()

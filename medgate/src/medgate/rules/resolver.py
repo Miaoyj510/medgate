@@ -60,6 +60,12 @@ class PublishedRule:
     dsl: Dsl | None
     candidate_id: int
     release_id: int
+    # --- 原文字段（R11-Z-1）---
+    # 此前 PublishedRule 只有编号没有原文，`_rule_quote` 取不到 → 线索 quote 为空串
+    # → **案件级按 HB-4 整条丢弃**：门级单测全绿，端到端却"发布前后判定不变"。
+    source_clause_text: str | None = None
+    rule_name: str | None = None
+    source_ref: str | None = None
 
     def matches_codes(self, codes: Any) -> bool:
         """该规则的锚点是否覆盖本行编码。无锚点 = 适用于全部。"""
@@ -83,7 +89,12 @@ class Resolution:
 
 
 def _rule_quote(candidate: Any) -> str:
-    """台账规则的原文（线索的"依据原文"必须来自规则，不能由判定层编）。"""
+    """台账规则的原文（线索的"依据原文"必须来自规则，不能由判定层编）。
+
+    **不能为空**：HB-4 要求线索带依据原文，缺一即丢弃。
+    此前这里取的是 PublishedRule（没有原文字段）→ 恒返回空串，
+    台账新产的线索在**案件级**被成建制丢弃（R11-Z-1）。
+    """
     return (getattr(candidate, "source_clause_text", None)
             or getattr(candidate, "rule_name", None) or "")
 
@@ -141,12 +152,19 @@ def published_rules(
             dsl=dsl,
             candidate_id=candidate.id,
             release_id=release.id,
+            source_clause_text=candidate.source_clause_text,
+            rule_name=candidate.rule_name,
+            source_ref=candidate.source_ref,
         ))
     return out
 
 
 def _locality(rule: PublishedRule, region_codes: tuple[str, ...]) -> int:
-    """属地优先排序：0 = 属地命中，1 = 国家规则，2 = 其他属地。"""
+    """属地优先排序：0 = 属地命中，1 = 国家规则，2 = **其他属地（不可用）**。
+
+    rank 2 不是"垫底候选"，而是**直接排除**：异地增补规则套到本案件上
+    就是误拦（R11-Z-9）。
+    """
     namespace = rule.namespace or ""
     if namespace.startswith("LOCAL-"):
         parts = namespace.split("-")
@@ -188,13 +206,22 @@ def resolve_for_check(
                 return Resolution(
                     reason=f"已发布的 {family} 规则均未覆盖本行编码，未唯一确定")
             rules = hit
-    region_codes = tuple(r for r in regions if r)
+    # 属地判断用**去掉 "CN" 之后**的结果：`canonical_region_codes` 恒含 "CN"，
+    # 此前直接判 `if not region_codes` 是**死代码**，"属地未确认"从未触发（R11-Z-9）。
+    region_codes = tuple(r for r in regions if r and r != "CN")
     if not region_codes:
         # 属地不明时不得套用属地增补规则（属地优先的前提是知道属地）
         national = [r for r in rules if not (r.namespace or "").startswith("LOCAL-")]
         if not national:
             return Resolution(reason=f"规则族 {family} 只有属地增补规则，而案件属地未确认")
         rules = national
+    ranks = [_locality(r, region_codes) for r in rules]
+    # rank 2 = 异地属地 → **直接排除**，不参与排序（R11-Z-9）
+    keep = [r for r, k in zip(rules, ranks) if k != 2]
+    if not keep:
+        return Resolution(
+            reason=f"规则族 {family} 的属地增补规则均不适用于本案件属地（{', '.join(region_codes)}）")
+    rules = keep
     ranks = [_locality(r, region_codes) for r in rules]
     best = min(ranks)
     group = [r for r, k in zip(rules, ranks) if k == best]
@@ -221,6 +248,33 @@ FAMILY_CATEGORY: dict[str, str] = {
     "COST-LIMIT": LIMIT_OVER,
     "COST-SCOPE": SCOPE_VIOLATION,
 }
+
+# 台账规则族的**触发语义**：
+#   "hit"  —— DSL 命中即出线索（限价类：条件成立即违规）
+#   "miss" —— DSL **不**命中才出线索（限定支付范围类：DSL 表达的是"满足条件"，
+#              条件不满足才是违规）
+#
+# 此前一律按 "hit" 处理，于是「scope.elements in E-DM-2TYPE」这种
+# "病例含该要素 = 合规"的规则，在合规病例上反而出「支付范围不符」误报（R11-Z-2）。
+FAMILY_TRIGGER: dict[str, str] = {
+    "COST-LIMIT": "hit",
+    "COST-SCOPE": "miss",
+}
+
+
+def _ledger_says_violation(
+    family: str, dsl_hit: bool, facts: dict[str, Any]
+) -> bool | None:
+    """台账规则是否认定本行违规。
+
+    返回 None = **无法判定**（例如限定支付范围族里病例要素不可解析 ——
+    「没有数据」不等于「不满足」，CR-1）。
+    """
+    if FAMILY_TRIGGER.get(family, "hit") == "miss":
+        if facts.get("scope.resolved") is not True:
+            return None
+        return not dsl_hit
+    return dsl_hit
 
 
 @dataclass(frozen=True)
@@ -284,10 +338,11 @@ class LedgerEvaluator:
         if res.rule is None or res.rule.dsl is None:
             return []
         try:
-            hit = evaluate_dsl(res.rule.dsl, facts)
+            dsl_hit = evaluate_dsl(res.rule.dsl, facts)
         except (TypeError, ValueError):
             return []
-        if not hit:
+        violation = _ledger_says_violation(family, dsl_hit, facts)
+        if violation is None or not violation:
             return []
         candidate = res.rule
         return [LedgerHit(
@@ -329,6 +384,7 @@ class RuleBindingSummary:
     unpublished: list[str] = field(default_factory=list)
     ambiguous: list[dict[str, Any]] = field(default_factory=list)
     conflicts: list[dict[str, Any]] = field(default_factory=list)
+    unregistered_categories: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -336,6 +392,7 @@ class RuleBindingSummary:
             "unpublished": list(self.unpublished),
             "ambiguous": list(self.ambiguous),
             "conflicts": list(self.conflicts),
+            "unregistered_categories": list(self.unregistered_categories),
             "bound": bool(self.resolved),
         }
 
@@ -364,7 +421,12 @@ def bind_clues(
         check = RULE_CHECK_BY_CATEGORY.get(category or "")
         if not check:
             continue
-        family = RULE_FAMILY_BY_CHECK[check]
+        family = RULE_FAMILY_BY_CHECK.get(check)
+        if family is None:
+            # 类别登记了、族没登记 → 显式告警（此前 KeyError 直接崩掉整条判定）
+            summary.unregistered_categories.append(
+                f"线索类别 {category} 没有登记规则族，无法解析台账规则号")
+            continue
         ref = str(clue.get("subject_ref") or "")
         key = (family, ref)
         res = cache.get(key)
@@ -403,11 +465,15 @@ def bind_clues(
         if facts is None:
             continue
         try:
-            hit = evaluate_dsl(rule.dsl, facts)
+            dsl_hit = evaluate_dsl(rule.dsl, facts)
         except (TypeError, ValueError):
             continue
-        clue["rule_dsl_hit"] = hit
-        if not hit and clue.get("group") == GROUP_VIOLATION:
+        clue["rule_dsl_hit"] = dsl_hit
+        violation = _ledger_says_violation(family, dsl_hit, facts)
+        if violation is None:
+            # 台账无法判定（要素不可解析）→ 不下结论，也不制造冲突
+            continue
+        if not violation and clue.get("group") == GROUP_VIOLATION:
             reason = (f"台账规则 {rule.rule_code}（{rule.namespace}）的条件在本行不成立，"
                       "与内置依据口径不一致，需规则维护岗裁决")
             clue["undetermined_reason"] = clue.get("undetermined_reason") or reason

@@ -218,7 +218,7 @@ def rule_iteration_board(session: Session) -> dict[str, Any]:
     输出按规则号一行：影子命中数、申诉数、撤销 / 维持 / 修正规则分布、
     驳回率、是否疑似误报。
     """
-    from ..models import AppealRecord, ClueOutcome
+    from ..models import AppealRecord, CaseRecord, ClueOutcome
 
     hits = session.scalars(select(RuleHit)).all()
     outcomes = session.scalars(select(ClueOutcome)).all()
@@ -247,14 +247,30 @@ def rule_iteration_board(session: Session) -> dict[str, Any]:
     # 申诉归集按**规则号**（R10-S7）：此前取 clue_id 的最后一段 —— 那是**主体号**
     # （如 "L1"），申诉记到幻影行上，真实规则行 appeals 恒为 0。
     # 现在用「案件 + 主体号」回查人工处置记录里的规则号；查不到的单列"未归号"。
-    rule_by_subject = {
-        (outcome.case_id, outcome.subject_ref): outcome.rule_code
+    rule_by_subject: dict[tuple[str, str], str] = {
+        (outcome.case_id, outcome.subject_ref or ""): outcome.rule_code
         for outcome in outcomes
         if outcome.rule_code
     }
+    # 再补一层：**案件卷宗快照**（受理时固化的 evidence_refs）。
+    # 只靠 ClueOutcome 的话，没跑过影子运行的案件上申诉仍然归不到规则号
+    # （ClueOutcome 只有影子运行会写，R11-S-8'）。
+    for record in session.scalars(select(CaseRecord)).all():
+        try:
+            handoff = json.loads(record.handoff_json or "{}")
+        except (TypeError, ValueError):
+            continue
+        for ref in handoff.get("evidence_refs") or []:
+            key = (record.case_id,
+                   f"{ref.get('subject_type')}:{ref.get('subject_ref')}")
+            if ref.get("rule_id") and key not in rule_by_subject:
+                rule_by_subject[key] = ref["rule_id"]
     for appeal in appeals:
-        subject_ref = appeal.clue_id.split(":")[-1] if appeal.clue_id else ""
-        code = rule_by_subject.get((appeal.case_id, subject_ref)) or UNATTRIBUTED
+        # **键必须是完整的 clue_id**（"fee_line:L1"）：写入侧存的就是复合键
+        # （`record_clue_outcomes` 用 f"{subject_type}:{subject_ref}"），
+        # 查询侧此前 split(":")[-1] 取到的是主体号（"L1"）→ 格式不匹配 → 恒 miss，
+        # 申诉全部落进"未归号"行（R11-S-8'：R10-S-7 的修复实际无效）。
+        code = rule_by_subject.get((appeal.case_id, appeal.clue_id or "")) or UNATTRIBUTED
         row = _row(code)
         row["appeals"] += 1
         if appeal.decision == "撤销线索":

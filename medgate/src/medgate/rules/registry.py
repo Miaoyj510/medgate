@@ -84,6 +84,34 @@ def import_rule_codes(path: str | Path, session: Session) -> ImportReport:
     return report
 
 
+def ensure_registered(
+    session: Session,
+    code: str,
+    *,
+    official_no: str | None = None,
+    source: str | None = None,
+    effective_from: date | None = None,
+) -> dict[str, Any]:
+    """确保规则号在注册表里有登记（幂等）。
+
+    注册表是 code → 台账号的时点映射。台账里发布了、注册表里没有 →
+    影子运行会把命中判成"无依据线索"（R11-S-3'）。
+    """
+    exists = session.scalars(
+        select(RuleCodeRegistry).where(RuleCodeRegistry.code == code)
+    ).first()
+    if exists is not None:
+        return {"ok": True, "created": False, "code": code}
+    session.add(RuleCodeRegistry(
+        code=code,
+        official_no=official_no or code,
+        source=source,
+        effective_from=effective_from or date.today(),
+    ))
+    session.flush()
+    return {"ok": True, "created": True, "code": code}
+
+
 def registered_codes(session: Session, day: date | None = None) -> set[str]:
     """注册表里（当前）可解析的规则号。"""
     day = day or date.today()

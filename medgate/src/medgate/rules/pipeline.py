@@ -658,11 +658,22 @@ def release_rule(
     effective_from: date | None = None,
     released_by: str | None = None,
     version: str | None = None,
+    actor_roles: list[str] | None = None,
 ) -> dict[str, Any]:
     """发布一条候选规则（R10-B1：此前 `release()` 全库无调用点）。
 
     这是给 API / CLI 用的**服务层入口**：定位候选 → 校验 → 发布 → 留痕。
+
+    `actor_roles` 传入时做**发布权校验**（R11-Q-2'）：此前角色校验只在 API 层，
+    CLI 完全不管 —— 同一操作两边要求不同。调用方把调用者在资格表里的角色传进来，
+    规则维护岗之外的角色一律拒绝。
     """
+    from ..codes import ROLE_RULE_MAINTAINER
+
+    if actor_roles is not None and ROLE_RULE_MAINTAINER not in actor_roles:
+        return {"ok": False, "reason": (
+            f"发布规则需要「{ROLE_RULE_MAINTAINER}」角色，"
+            f"当前角色为 {'/'.join(actor_roles) or '（无）'}")}
     candidate = find_candidate(session, rule_code, namespace)
     if candidate is None:
         return {"ok": False, "reason": (
@@ -680,7 +691,21 @@ def release_rule(
         result["effective_from"] = (
             effective_from or candidate.effective_from or date.today()
         ).isoformat()
+        _ensure_registry(session, candidate)
     return result
+
+
+def _ensure_registry(session: Session, candidate: RuleCandidate) -> None:
+    """发布时把规则号登记进注册表（R11-S-3'）。
+
+    注册表是 code → 台账号的时点映射；台账里没有登记的规则号，
+    影子运行会判成"已登记但没有生效发布"，命中分布直接失真。
+    """
+    from .registry import ensure_registered
+
+    ensure_registered(session, candidate.rule_code,
+                       official_no=candidate.rule_code,
+                       source="规则台账自动登记")
 
 
 def rollback_release(session: Session, *, release_id: int, reason: str) -> dict[str, Any]:

@@ -23,9 +23,12 @@ VENV_PY=".venv/bin/python"
 echo "[2/4] 安装依赖"
 "$VENV_PY" -m pip install --quiet --disable-pip-version-check -e "./medgate[dev]"
 
+# **先 export**：两步必须指向同一个库。
+# 此前是 "sqlite://$ROOT/..."（三斜杠）→ 拼出相对路径的 database，
+# uvicorn 打开的库与 demo_seed 写入的库**不是同一个**，且父目录不存在时直接起不来（R11-Z-11）。
+export DATABASE_URL="sqlite:///$ROOT/medgate/data/demo.db"
+
 echo "[3/4] 装载演示种子"
 "$VENV_PY" scripts/demo_seed.py
-
-export DATABASE_URL="sqlite://$ROOT/medgate/data/demo.db"
 echo "[4/4] 启动演示工作台 → http://127.0.0.1:${PORT}/console/"
 exec "$VENV_PY" -m uvicorn medgate.api:app --host 127.0.0.1 --port "$PORT"

@@ -144,8 +144,15 @@ def code_system_of(session: Session, code: str, day: date) -> str | None:
 
     服务项目与耗材**不适用**药品目录与药品限价；把它们当药品去查目录，
     每一行都会误报"目录不符"（第 1.16 轮联调发现）。
+
+    **同码跨体系时返回 None**（R11-S-23'）：此前直接取 `valid[0]` ——
+    没有 ORDER BY 时读数取决于库返回顺序，同一份数据可能两次跑出两个结论
+    （9999 元的药品按耗材免检，或者出限价不符）。体系不唯一就是**不唯一**，
+    交由闸门判"体系不可识别 → 未判定"。
     """
     entry, systems = _lookup_code(session, code, None, day)
+    if len(systems) > 1:
+        return None
     if entry is not None:
         return entry.code_system
     return systems[0] if systems else None
