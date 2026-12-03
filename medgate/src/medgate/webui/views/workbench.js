@@ -11,6 +11,9 @@ const GROUP_META = {
 
 const STATUS_META = {
   G1_PENDING: { label: '待签核', chip: 'chip-info' },
+  REVIEWING: { label: '审核中', chip: 'chip-neutral' },
+  APPEALED: { label: '申诉中', chip: 'chip-advisory' },
+  APPEAL_PACKET: { label: '申诉复核中', chip: 'chip-advisory' },
   G1_COST_SIGNED: { label: '费用侧已签', chip: 'chip-info' },
   G1_DRUG_SIGNED: { label: '用药侧已签', chip: 'chip-info' },
   G1_BOTH_SIGNED: { label: '双岗齐备', chip: 'chip-ok' },
@@ -617,12 +620,46 @@ async function openNewCase() {
   });
 }
 
-export async function renderWorkbench(main) {
-  main.innerHTML = `<div class="workbench">
-    <section class="wb-col scroll" id="wb-list"></section>
-    <section class="wb-col scroll" id="wb-detail"></section>
-    <section class="wb-col side scroll" id="wb-side"></section>
+/* 首屏导览：打开工作台时不知道从哪开始。
+ * 可关闭，关闭状态记在 localStorage（下次不再打扰）。 */
+const GUIDE_KEY = "medgate.guide.dismissed";
+
+function guideHtml() {
+  let dismissed = false;
+  try { dismissed = localStorage.getItem(GUIDE_KEY) === "1"; } catch { /* 隐私模式忽略 */ }
+  if (dismissed) return "";
+  return `<div class="wb-guide" id="wb-guide">
+    <div class="wb-guide-body">
+      <b>5 分钟演示路线</b>（示例案件号，演示库自带）
+      <ol>
+        <li><span class="mono">DEMO-0005</span>（申诉复核中）→ 右栏「<b>裁定</b>」：四类结论 + 理由必填；「<b>证据包</b>」看六层依据</li>
+        <li><span class="mono">DEMO-0003</span>（已归档）→ 完整闭环成品；「<b>审计轨迹</b>」回看 15 条事件</li>
+        <li><span class="mono">DEMO-0006</span>（硬阻断）→ 版本冲突时系统**不给结论**，只说缺什么</li>
+        <li>「<b>台账</b>」页 → 候选规则两岗「确认」→「发布」→ 回到案件页看新规则参与判定</li>
+        <li>「<b>评测</b>」页 → 三项零容忍指标与影子命中分布</li>
+      </ol>
+    </div>
+    <button type="button" class="btn btn-sm btn-ghost" id="wb-guide-close">知道了</button>
   </div>`;
+}
+
+export async function renderWorkbench(main) {
+  main.innerHTML = `<div class="wb-shell">
+    ${guideHtml()}
+    <div class="workbench">
+      <section class="wb-col scroll" id="wb-list"></section>
+      <section class="wb-col scroll" id="wb-detail"></section>
+      <section class="wb-col side scroll" id="wb-side"></section>
+    </div>
+  </div>`;
+  const guideClose = document.getElementById("wb-guide-close");
+  if (guideClose) {
+    guideClose.addEventListener("click", () => {
+      const guide = document.getElementById("wb-guide");
+      if (guide) guide.remove();
+      try { localStorage.setItem(GUIDE_KEY, "1"); } catch { /* 忽略 */ }
+    });
+  }
   await loadCases();
   if (state.selectedId && !state.cases.some((c) => c.case_id === state.selectedId)) {
     state.selectedId = null;

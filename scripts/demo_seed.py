@@ -76,6 +76,113 @@ CASE_SIMPLE = {
 }
 
 
+CASE_ARCHIVED = dict(CASE_RICH, case_id="DEMO-0003")
+CASE_REJECTED = dict(CASE_RICH, case_id="DEMO-0004")
+CASE_APPEALED = dict(CASE_RICH, case_id="DEMO-0005")
+# 硬阻断件：声明的目录版本与就诊日解析出的版本不一致 → HB-1 阻断
+CASE_BLOCKED = dict(
+    CASE_SIMPLE,
+    case_id="DEMO-0006",
+    declared_catalog_version="NRDL-2024",
+)
+# 纯费用件：只有费用明细、**没有处方** → 用药侧无判定内容（可走免除声明）
+CASE_COST_ONLY = {
+    "case_id": "DEMO-0007",
+    "region": "江西-南昌",
+    "service_date": "2026-03-14",
+    "allergies": [],
+    "diagnoses": [{"name": "2型糖尿病"}],
+    "lines": [
+        {"line_ref": "L1", "local_code": "XY0002", "name": "二甲双胍缓释片",
+         "spec": "0.5g", "price": 0.50, "unit": "片"},
+    ],
+    "prescriptions": [],
+}
+
+
+def _seed_closed_cases(session) -> None:
+    """造出**不同状态**的演示案：已归档 / 已驳回 / 待复议 / 硬阻断 / 纯费用件。
+
+    为什么要专门造：演示库如果清一色"待签核"，观众看不出系统能走完整
+    生命周期，也点不到"复议裁定"与"归档"这两个动作。
+    """
+    import json
+
+    from medgate.models import CaseRecord
+    from medgate.orchestration import run_case
+    from medgate.orchestration.appeal import build_evidence_pack, submit_appeal
+    from medgate.orchestration.signoff import (
+        archive_case,
+        open_case,
+        sign,
+        waive_gate,
+    )
+
+    def open_it(case: dict) -> str:
+        result = run_case(dict(case), session=session)
+        opened = open_case(session, result, raw_case=case)
+        session.flush()
+        return opened["case_id"]
+
+    def sign_gate(case_id: str, gate: str, actor: str, role: str,
+                  conclusion: str = "agree", reason: str = "") -> None:
+        sign(session, case_id, gate=gate, role=role, actor=actor,
+             conclusion=conclusion, reason=reason or "已逐条核对")
+        session.flush()
+
+    def resolve_cross(case_id: str) -> None:
+        for actor, role in (("李医保", "医保办审核员"), ("张药师", "临床药师")):
+            sign_gate(case_id, "cross", actor, role, "agree", "双岗已共同裁决")
+
+    # ① 已归档：走完双签 → 跨闸门裁决 → 归档（完整闭环的成品件）
+    archived_id = open_it(CASE_ARCHIVED)
+    sign_gate(archived_id, "cost", "李医保", "医保办审核员")
+    sign_gate(archived_id, "drug", "张药师", "临床药师")
+    resolve_cross(archived_id)
+    archive_case(session, archived_id, actor="李医保",
+                 reason="双岗已核，无异议，归档")
+
+    # ② 已驳回：费用侧驳回 → 整件挂起（另一方待办失效）
+    rejected_id = open_it(CASE_REJECTED)
+    sign_gate(rejected_id, "cost", "李医保", "医保办审核员", "reject",
+              "单价与目录支付标准不符，退回医师核对")
+
+    # ③ 待复议：双签后对一条费用线索发起申诉并组装证据包 → 可直接点"裁定"
+    appealed_id = open_it(CASE_APPEALED)
+    sign_gate(appealed_id, "cost", "李医保", "医保办审核员")
+    sign_gate(appealed_id, "drug", "张药师", "临床药师")
+    resolve_cross(appealed_id)
+    from sqlalchemy import select
+
+    record = session.scalars(
+        select(CaseRecord).where(CaseRecord.case_id == appealed_id)
+    ).first()
+    handoff = json.loads((record.handoff_json if record else "") or "{}")
+    clue_ids = list(handoff.get("clue_ids") or [])
+    if clue_ids:
+        appeal = submit_appeal(
+            session, case_id=appealed_id, clue_id=clue_ids[0],
+            appellant_role="医保办审核员",
+            reason="该用药存在临床必要性，属合理用药",
+            expected_action="撤销线索",
+        )
+        session.flush()
+        if appeal.get("appeal_id"):
+            build_evidence_pack(session, appeal["appeal_id"])
+            session.flush()
+
+    # ④ 硬阻断：声明的目录版本与就诊日解析结果不一致 → HB-1
+    open_it(CASE_BLOCKED)
+
+    # ⑤ 纯费用件：没有处方 → 用药侧无判定内容，由对侧岗位显式声明免除
+    cost_only_id = open_it(CASE_COST_ONLY)
+    sign_gate(cost_only_id, "cost", "李医保", "医保办审核员")
+    waive_gate(session, cost_only_id, gate="drug", actor="李医保",
+               role="医保办审核员",
+               reason="本件无处方，用药侧本轮没有可判定内容")
+    session.flush()
+
+
 def build(db_path: Path, *, reset: bool = False) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     if reset and db_path.exists():
@@ -160,10 +267,13 @@ def build(db_path: Path, *, reset: bool = False) -> None:
             release_rule(session, rule_code=code, scope_type=scope_type,
                          scope_value=scope_value, released_by=KEEPER_ACTOR)
 
-        # 受理两件示例案
+        # ---- 受理不同状态的演示案（让"生命周期"一眼可见）----
         for case in (CASE_RICH, CASE_SIMPLE):
             result = run_case(dict(case), session=session)
             open_case(session, result, raw_case=case)
+        session.flush()
+
+        _seed_closed_cases(session)
         session.commit()
 
     db.dispose_engine()

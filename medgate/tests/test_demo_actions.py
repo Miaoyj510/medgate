@@ -511,3 +511,57 @@ def test_frontend_views_wire_new_actions():
     for token in ("data-confirm", "data-release", "api.confirmRule",
                   "api.releaseRule", "api.shadowRunCase"):
         assert token in ledger, token
+
+
+# ============================== ⑦ 演示包 ==============================
+
+def test_demo_seed_builds_cases_in_every_lifecycle_state(tmpfile):
+    """演示库必须自带**不同状态**的案件（否则演示看不出生命周期）。
+
+    用**子进程**跑种子脚本：它会改全局的 DATABASE_URL 与连接池，
+    在测试进程里直接跑会污染别的用例。
+    """
+    import sqlite3
+    import subprocess
+    import sys
+
+    db_path = Path(tmpfile) / "demo.db"
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, str(root / "scripts" / "demo_seed.py"),
+         "--db", str(db_path)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        cwd=root,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    con = sqlite3.connect(db_path)
+    try:
+        states = dict(con.execute("select case_id, status from case_record"))
+        appeals = con.execute("select count(*) from appeal_record").fetchone()[0]
+    finally:
+        con.close()
+    assert len(states) >= 7, states
+    for expected in ("ARCHIVED", "G1_REJECTED", "APPEAL_PACKET", "BLOCKED",
+                     "G1_PENDING"):
+        assert expected in states.values(), (expected, states)
+    assert appeals >= 1, "演示库应当有一件待复议的申诉（否则点不到「裁定」）"
+
+
+def test_demo_tokens_are_long_enough_and_shared():
+    """演示令牌三处一致且 ≥20 字符（R12-S-9'' 的回归）。"""
+    import csv
+    import re
+
+    from medgate.auth import MIN_TOKEN_LENGTH
+
+    root = Path(__file__).resolve().parents[2]
+    with (root / "medgate" / "seed" / "api_credentials_sample.csv").open(
+        encoding="utf-8"
+    ) as fh:
+        csv_tokens = {row["账户"]: row["令牌"] for row in csv.DictReader(fh)}
+    app_js = (root / "medgate" / "src" / "medgate" / "webui" / "app.js").read_text(
+        encoding="utf-8")
+    js_tokens = dict(re.findall(r"actor: '([^']+)'.*?token: '([^']+)'", app_js))
+    assert csv_tokens == js_tokens, "前端与种子 CSV 的演示令牌不一致"
+    for actor, token in csv_tokens.items():
+        assert len(token) >= MIN_TOKEN_LENGTH, f"{actor} 的演示令牌短于 {MIN_TOKEN_LENGTH}"
