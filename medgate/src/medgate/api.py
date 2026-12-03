@@ -620,6 +620,27 @@ def create_app() -> FastAPI:
                             actor=identity["actor"], role=role, reason=payload.reason)
         return _gate_response(result)
 
+    @app.post("/cases/{case_id}/confirm-no-findings")
+    def confirm_clean_case(case_id: str, payload: ReasonIn,
+                           identity: dict = Depends(resolve_actor),
+                           session: Session = Depends(get_session)):
+        """简化确认（R14-B1 / Q-1'' 裁决）：双免除件归档前的人工出口。
+
+        只能由**签核岗**作出；角色由服务端资格表推出，调用方无权自报。
+        """
+        from .codes import ROLE_CLINICAL_PHARMACIST, ROLE_COST_REVIEWER
+        from .orchestration.signoff import confirm_no_findings
+
+        role = next((r for r in identity["roles"]
+                     if r in (ROLE_COST_REVIEWER, ROLE_CLINICAL_PHARMACIST)), None)
+        if role is None:
+            raise HTTPException(status_code=403, detail={
+                "detail": "简化确认只能由医保办或临床药师作出，当前账户登记角色为 "
+                          f"{'/'.join(identity['roles']) or '（无）'}"})
+        result = confirm_no_findings(session, case_id, actor=identity["actor"],
+                                     role=role, reason=payload.reason)
+        return _gate_response(result)
+
     @app.post("/cases/{case_id}/acknowledge-degradation")
     def ack_degradation(case_id: str, payload: ReasonIn,
                         identity: dict = Depends(resolve_actor),

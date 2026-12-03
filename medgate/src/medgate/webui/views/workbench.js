@@ -274,6 +274,7 @@ function renderSide() {
           <button type="button" class="btn" data-sign="cross" data-conclusion="agree">${icon('check', 'icon icon-sm')}裁决跨闸门冲突</button>
         ` : ''}
         ${myGate ? `<button type="button" class="btn btn-ghost btn-sm" data-waive="${myGate === 'cost' ? 'drug' : 'cost'}">${icon('shield', 'icon icon-sm')}声明该侧无判定内容（免除签核）</button>` : ''}
+        ${status.clean_confirm_needed && myGate ? `<button type="button" class="btn btn-primary" data-confirm-clean="1">${icon('check', 'icon icon-sm')}简化确认（两侧无可判定内容）</button>` : ''}
         ${status.archivable ? `<button type="button" class="btn btn-primary" data-archive="1">${icon('archive', 'icon icon-sm')}归档案件</button>` : ''}
       </div>
       <div class="signoff-note">
@@ -311,6 +312,8 @@ function renderSide() {
   if (waiveBtn) waiveBtn.addEventListener('click', () => openWaive(waiveBtn.dataset.waive));
   const archiveBtn = host.querySelector('[data-archive]');
   if (archiveBtn) archiveBtn.addEventListener('click', () => openArchive());
+  const confirmCleanBtn = host.querySelector('[data-confirm-clean]');
+  if (confirmCleanBtn) confirmCleanBtn.addEventListener('click', () => openConfirmClean());
   const auditBtn = host.querySelector('[data-audit]');
   if (auditBtn) auditBtn.addEventListener('click', () => openAudit());
   host.querySelectorAll('[data-pack]').forEach((btn) => {
@@ -533,10 +536,21 @@ async function openAudit() {
   });
 }
 
+/** 简化确认：两侧都无判定项（双免除）的案件，归档前的人工出口（R14-B1）。 */
+function openConfirmClean() {
+  reasonModal('简化确认：两侧无可判定内容', {
+    hint: '两侧都已声明「无判定内容」时，归档前须有人工确认一次 —— 归档是终态，不能由两条豁免声明自动产生。确认会写进签核流与审计轨迹。',
+    confirmLabel: '确认并留痕',
+    onSubmit: async (reason) => {
+      await api.confirmClean(state.selectedId, { reason });
+    },
+  });
+}
+
 /** 归档：ARCHIVED 是终态，归档后只能走申诉回环。 */
 function openArchive() {
   reasonModal('归档案件', {
-    hint: '归档前会再校验四道闸门（双岗齐备 / 跨闸门冲突已裁决 / 降级已确认 / 依据四要素齐备）。归档是终态，此后只能走申诉回环。',
+    hint: '归档前会再校验五道闸门（双岗齐备 / 至少一条人工认可或简化确认 / 跨闸门冲突已裁决 / 降级已确认 / 依据四要素齐备）。归档是终态，此后只能走申诉回环。',
     confirmLabel: '确认归档',
     onSubmit: async (reason) => {
       await api.archiveCase(state.selectedId, { reason });
@@ -633,7 +647,7 @@ function guideHtml() {
       <b>5 分钟演示路线</b>（示例案件号，演示库自带）
       <ol>
         <li><span class="mono">DEMO-0005</span>（申诉复核中）→ 右栏「<b>裁定</b>」：四类结论 + 理由必填；「<b>证据包</b>」看六层依据</li>
-        <li><span class="mono">DEMO-0003</span>（已归档）→ 完整闭环成品；「<b>审计轨迹</b>」回看 15 条事件</li>
+        <li><span class="mono">DEMO-0003</span>（已归档）→ 完整闭环成品；「<b>审计轨迹</b>」回看完整事件流（受理 → 双签 → 跨闸裁决 → 归档）</li>
         <li><span class="mono">DEMO-0006</span>（硬阻断）→ 版本冲突时系统**不给结论**，只说缺什么</li>
         <li>「<b>台账</b>」页 → 候选规则两岗「确认」→「发布」→ 回到案件页看新规则参与判定</li>
         <li>「<b>评测</b>」页 → 三项零容忍指标与影子命中分布</li>

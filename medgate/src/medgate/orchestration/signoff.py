@@ -84,6 +84,12 @@ GATE_ROLE = {
 CROSS_GATE = GATE_CROSS
 CROSS_ROLES = (ROLE_COST_REVIEWER, ROLE_CLINICAL_PHARMACIST)
 
+# 简化确认（R14-B1 / Q-1'' 裁决）：两侧都无判定项、双双免除签核的案件，
+# 归档前必须由任一签核岗做一次**人工简化确认**。
+# 记录走签核流（gate=confirm / conclusion=confirmed），回放与审计都看得见。
+CONFIRM_GATE = "confirm"
+CONFIRM_CONCLUSION = "confirmed"
+
 # 禁止签核的状态（R7-B2）
 _SIGN_FORBIDDEN_STATES = {
     CASE_BLOCKED: "硬阻断件（版本不可解析 / 版本声明冲突），不得进入签核",
@@ -778,8 +784,13 @@ def case_status(session: Session, case_id: str) -> dict[str, Any]:
             SignoffRecord.round == round_no,
         ).order_by(SignoffRecord.id)
     ).all()
-    signed = {row.gate: row.role for row in signoffs}
+    # `signed` 回答"哪一岗签了"，简化确认（gate=confirm）不是闸门签核，不进这张表
+    signed = {row.gate: row.role for row in signoffs if row.gate != CONFIRM_GATE}
     archive = can_archive(session, case_id)
+    clean_confirm_needed = bool(
+        archive["hard_block"] == "HB-6"
+        and "简化确认" in (archive["reason"] or "")
+    )
     return {
         "found": True,
         "status": record.status,
@@ -802,6 +813,12 @@ def case_status(session: Session, case_id: str) -> dict[str, Any]:
         ],
         "archivable": archive["allowed"],
         "archive_block_reason": archive["reason"],
+        # 前端据此决定要不要显示「简化确认」按钮（双免除件归档前的唯一出口）
+        "clean_confirm_needed": clean_confirm_needed,
+        "clean_confirmed": any(
+            row.gate == CONFIRM_GATE and row.conclusion == CONFIRM_CONCLUSION
+            for row in signoffs
+        ),
     }
 
 
@@ -917,14 +934,141 @@ def waive_gate(
     return {"ok": True, "status": record.status, "gate": gate}
 
 
+def confirm_no_findings(
+    session: Session,
+    case_id: str,
+    *,
+    actor: str,
+    role: str,
+    reason: str,
+    principal: Principal | None = None,
+) -> dict[str, Any]:
+    """简化确认：两侧都无判定项（双免除）的案件，归档前的人工出口（R14-B1）。
+
+    为什么需要它：`can_archive` 要求本轮至少一条人工「认可」，否则两条
+    免除声明就能把一件**零人工结论**的案件送进归档终态。但纯干净件两侧
+    确实都没有可判定内容，让两岗各签一张"认可线索"的空单没有业务含义 ——
+    因此给一个**显式、留痕、有人负责**的出口：
+
+      · 只能由**签核岗**（医保办 / 临床药师）作出，规则维护岗不审案件；
+      · 两侧本轮**必须都真的没有本侧线索**（有线索就不是"无判定项"）；
+      · 两侧本轮**必须都已签完**（免除或认可），确认是最后一步；
+      · 写进签核流（`gate=confirm` / `conclusion=confirmed`），回放看得见。
+    """
+    record = session.scalars(
+        select(CaseRecord).where(CaseRecord.case_id == case_id)
+    ).first()
+    if record is None:
+        return {"ok": False, "reason": f"案件 {case_id} 不存在", "hard_block": None}
+    if not (actor and role and reason):
+        return {"ok": False, "status": record.status,
+                "reason": "简化确认必须写明确认人、角色与理由",
+                "hard_block": HB_SIGNOFF_FIELDS}
+    if record.status in _SIGN_FORBIDDEN_STATES:
+        reason_text = _SIGN_FORBIDDEN_STATES[record.status]
+        _audit(session, case_id, "human.case.denied", {
+            "actor": actor, "role": role, "status": record.status,
+            "reason": reason_text, "hard_block": "STATE",
+        })
+        session.flush()
+        return {"ok": False, "status": record.status, "reason": reason_text,
+                "hard_block": "STATE"}
+    if role not in CROSS_ROLES:
+        _audit(session, case_id, "human.case.denied", {
+            "actor": actor, "role": role, "reason": "简化确认只能由签核岗作出",
+            "hard_block": HB_SIGNOFF_ROLE,
+        })
+        session.flush()
+        return {"ok": False, "status": record.status,
+                "reason": (f"简化确认只能由医保办或临床药师作出，"
+                           f"当前角色为「{role}」"),
+                "hard_block": HB_SIGNOFF_ROLE}
+
+    # 资格与代签（HB-9）：与 sign() 同一条规则
+    if principal is not None:
+        if principal.actor != actor:
+            return {"ok": False, "status": record.status,
+                    "reason": "确认人与注入的 Principal 不一致",
+                    "hard_block": HB_SIGNOFF_ROLE}
+        actor_roles = list(principal.roles)
+    else:
+        actor_roles = _actor_roles(session, actor)
+    if role not in actor_roles:
+        _audit(session, case_id, "human.case.denied", {
+            "actor": actor, "role": role, "actor_roles": actor_roles,
+            "reason": "确认人未登记该角色资格", "hard_block": HB_SIGNOFF_ROLE,
+        })
+        session.flush()
+        return {"ok": False, "status": record.status,
+                "reason": f"确认人「{actor}」未登记「{role}」资格（不得代签）",
+                "hard_block": HB_SIGNOFF_ROLE}
+
+    snapshot = _clue_snapshot(record)
+    side_types = {"cost": ("fee_line",), "drug": ("prescription", "drug_pair")}
+    for gate, types in side_types.items():
+        count = len([ref for ref in (snapshot.get("evidence_refs") or [])
+                     if ref.get("subject_type") in types])
+        if count:
+            _audit(session, case_id, "human.case.denied", {
+                "actor": actor, "role": role, "gate": gate, "clues": count,
+                "reason": "该侧有线索，不得用简化确认代替签核",
+                "hard_block": "HB-6",
+            })
+            session.flush()
+            return {"ok": False, "status": record.status,
+                    "reason": (f"「{gate}」侧有 {count} 条线索，不是无判定项；"
+                               "请按正常签核流程处置，不得用简化确认代替"),
+                    "hard_block": "HB-6"}
+
+    round_no = record.round or 1
+    current = session.scalars(
+        select(SignoffRecord).where(
+            SignoffRecord.case_id == case_id,
+            SignoffRecord.round == round_no,
+        )
+    ).all()
+    signed_gates = {row.gate for row in current
+                    if row.conclusion in _SIGNED_CONCLUSIONS}
+    missing = [g for g in (GATE_COST, GATE_DRUG) if g not in signed_gates]
+    if missing:
+        return {"ok": False, "status": record.status,
+                "reason": ("双岗签核未齐备：" + "、".join(missing)
+                           + "，简化确认只能在两侧都签完之后作出"),
+                "hard_block": "HB-6"}
+    if any(row.gate == CONFIRM_GATE and row.role == role for row in current):
+        return {"ok": False, "status": record.status,
+                "reason": "本轮该岗位已做过简化确认，记录只追加不可改",
+                "hard_block": None}
+
+    session.add(SignoffRecord(
+        case_id=case_id, round=round_no, gate=CONFIRM_GATE, role=role,
+        actor=actor, conclusion=CONFIRM_CONCLUSION, reason=reason,
+        clue_snapshot=_dump(snapshot), version_triple=record.version_triple,
+        created_at=_now(),
+    ))
+    record.updated_at = _now()
+    _audit(session, case_id, "human.case.confirmed_clean", {
+        "actor": actor, "role": role, "reason": reason, "round": round_no,
+    })
+    _sync_pending_actions(session, record)
+    session.flush()
+    return {"ok": True, "status": record.status, "gate": CONFIRM_GATE}
+
+
 def can_archive(session: Session, case_id: str) -> dict[str, Any]:
     """归档前校验（HB-6 + HB-11 + FR-GATE-06）。
 
-    四道闸门，缺一不可：
+    五道闸门，缺一不可：
       ① cost + drug **两岗都有签核记录**（不按线索推导，R7-B1）；
+      ①' 本轮**至少有一条人工「认可」**结论 —— 两侧都是免除声明时，
+         须有任一签核岗做过一次**简化确认**（R14-B1 / Q-1'' 裁决）；
       ② 存在跨闸门冲突时，两岗各签一次 cross，冲突才算裁决；
       ③ 带降级标记（degradation_flags / GATE_ERROR）的案件须人工确认过降级；
       ④ handoff 的证据引用四要素齐备（FR-GATE-06）。
+
+    闸①' 的来历：1.25 的裁决写的是"双免除件必须走一次简化确认才可归档"，
+    但当时**代码零改动** —— 两条豁免声明就能把一件零人工结论的案件送进
+    归档终态（第 14 轮 R14-B1 实测）。这次把它真正接上。
     """
     record = session.scalars(
         select(CaseRecord).where(CaseRecord.case_id == case_id)
@@ -953,6 +1097,28 @@ def can_archive(session: Session, case_id: str) -> dict[str, Any]:
             "reason": "双岗签核未齐备：" + "、".join(missing_gates) + "（HB-6）",
             "hard_block": "HB-6",
         }
+
+    # 闸①'（R14-B1）：本轮必须至少有一条**人工「认可」**。
+    # 只认 cost / drug / cross 三个闸门的 agree —— 简化确认（gate=confirm）
+    # 单独算，不冒充"认可"。
+    agrees = [
+        row for row in signoffs
+        if row.conclusion == SIGNOFF_AGREE
+        and row.gate in (GATE_COST, GATE_DRUG, CROSS_GATE)
+    ]
+    if not agrees:
+        confirms = [
+            row for row in signoffs
+            if row.gate == CONFIRM_GATE and row.conclusion == CONFIRM_CONCLUSION
+        ]
+        if not confirms:
+            return {
+                "allowed": False,
+                "reason": ("本轮没有任何人工「认可」结论：两侧均为免除声明，"
+                           "须由任一签核岗做一次简化确认（确认两侧确无可判定内容）"
+                           "后方可归档（HB-6）"),
+                "hard_block": "HB-6",
+            }
 
     handoff = _handoff_of(record)
     conflicts = handoff.get("cross_gate_flags") or []

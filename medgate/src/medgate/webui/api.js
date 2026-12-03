@@ -76,6 +76,7 @@ export const api = {
   createCase: (payload) => request('/cases', { method: 'POST', body: payload }),
   sign: (id, payload) => request(`/cases/${encodeURIComponent(id)}/sign`, { method: 'POST', body: payload }),
   waive: (id, payload) => request(`/cases/${encodeURIComponent(id)}/waive`, { method: 'POST', body: payload }),
+  confirmClean: (id, payload) => request(`/cases/${encodeURIComponent(id)}/confirm-no-findings`, { method: 'POST', body: payload }),
   appeal: (id, payload) => request(`/cases/${encodeURIComponent(id)}/appeals`, { method: 'POST', body: payload }),
   appealStatus: (id) => request(`/appeals/${id}`),
   decideAppeal: (id, payload) => request(`/appeals/${id}/decision`, { method: 'POST', body: payload }),

@@ -187,6 +187,17 @@ def element_terms(element: ScopeElement) -> list[str]:
 _NEGATION_MARKERS = ("无", "否认", "排除", "不伴", "未见", "除外", "非", "未")
 _SUSPICION_MARKERS = ("疑似", "可能", "待排", "待查", "考虑", "待定", "？", "?")
 
+# 标记分**前置**与**后置**两类（R14-B2②）：
+#   · 前置 = 写在要素**之前**、修饰它后面的词（「疑似2型糖尿病」「无高血压」）；
+#   · 后置 = 紧跟在要素**之后**（「2型糖尿病？」「2型糖尿病待排」）。
+# 此前 after 窗口把**全部**疑似标记都算进去，于是
+# 「2型糖尿病疑似房颤」里的「疑似」被当成 2 型糖尿病的后置标记 ——
+# 它修饰的是**房颤**，2 型糖尿病被降级成疑似（覆盖率损失 + 人工量）。
+_SUSPICION_PREFIX = ("疑似", "可能", "待排", "待查", "考虑", "待定")
+# 「可能」只作前置（「可能2型糖尿病」）；「2型糖尿病可能房颤」里的「可能」
+# 修饰的是**房颤** —— 作后置会把前一个要素误降级（R14-B2② 实测形状）。
+_SUSPICION_POSTFIX = ("？", "?", "待排", "待查", "待定")
+
 # 标记与要素之间的最大间隔（归一后已去空白，标记紧贴要素最常见）
 _MARKER_WINDOW = 4
 
@@ -195,9 +206,34 @@ _MARKER_WINDOW = 4
 # 此前在**去分隔符的整串**上开窗，上一条诊断的「无」会串到下一条要素上 ——
 # 同一条内容，HIS 写成一行还是两行，结论就不同。
 #
-# 注意**不能用空白做分隔符**：中文条款常写成「限用于 2 型糖尿病患者」，
-# 按空白切会把「2 型糖尿病」切碎，条款侧就再也匹配不到该要素了。
-_SEGMENT_BREAK = re.compile(r"[、，,;；。]")
+# **换行也是分隔符**（R14-B2①）：出院小结 / 诊断列表常一行一条诊断，
+# 「无疟\n2型糖尿病」此前因为前项「疟」不在要素词典里（不产生命中、
+# 下界不推进）而把「无」串到 2 型糖尿病上 → 确定不符的**误拦**线索。
+_SEGMENT_BREAK = re.compile(r"[、，,;；。\n\r]")
+
+# **空白是软分隔符**（R14-B2①）：「无疟 2型糖尿病」这种并列诊断也要截断。
+# 早先不敢用空白做分隔符，理由是「限用于 2 型糖尿病患者」会被切碎 ——
+# 那条理由**不成立**：要素**匹配**在归一串（已去空白）上做，
+# `_SEGMENT_BREAK` 只作用于**语气窗口**，与条款命中无关。
+#
+# 但不能一律截断：「否认 2型糖尿病」里的空白**不是**并列诊断的分隔，
+# 标记「否认」修饰的正是空白后面的词。判据：
+#   · 空白**前**那个词若以语气标记结尾 → 标记修饰后面的词，**不截断**；
+#   · 否则（无疟 / 无高血压 / 疟疾待排）→ 是并列诊断之间的空白，**截断**。
+_WHITESPACE = re.compile(r"\s")
+
+
+def _ends_with_marker(token: str) -> bool:
+    """词尾是不是语气标记（「否认」「患者否认」→ True；「无疟」「无高血压」→ False）。"""
+    return any(token.endswith(m) for m in _NEGATION_MARKERS + _SUSPICION_PREFIX)
+
+
+def _only_postfix_markers(token: str) -> bool:
+    """词是否**只**由后置标记组成（「待排」「？待排」→ True；「待排疟疾」→ False）。"""
+    rest = token
+    for marker in sorted(_SUSPICION_POSTFIX, key=len, reverse=True):
+        rest = rest.replace(marker, "")
+    return rest == ""
 
 
 @dataclass(frozen=True)
@@ -219,24 +255,61 @@ def _marker_before(text: str, start: int, floor: int = 0) -> str:
     于是 `无房颤 2型糖尿病` 里的「无」会飘到 2 型糖尿病上 ——
     串不串味取决于要素名字的**长度**（"无高血压 " 恰好 5 字、"无房颤 " 只有 4 字），
     这与评审实测到的"5/7 形状错"同族。
+
+    **换行与空白也是分隔符**（R14-B2①）：前项是**未登记要素**时不会产生命中，
+    `floor` 推不动，只能靠分隔符截断 —— 「无疟\n2型糖尿病」「无疟 2型糖尿病」
+    里的「无」修饰的是前项，不是 2 型糖尿病。
+    空白是**软**分隔：空白前的词若以语气标记结尾（「否认 2型糖尿病」），
+    说明标记修饰的正是空白后面的词，不截断。
     """
     limit = max(0, start - _MARKER_WINDOW)
     segment_start = limit
-    for i in range(start - 1, limit - 1, -1):
-        if _SEGMENT_BREAK.match(text[i]):
+    i = start - 1
+    while i >= limit:
+        ch = text[i]
+        if _SEGMENT_BREAK.match(ch):
             segment_start = i + 1
             break
+        if _WHITESPACE.match(ch):
+            j = i - 1
+            while j >= 0 and not (_SEGMENT_BREAK.match(text[j]) or _WHITESPACE.match(text[j])):
+                j -= 1
+            if not _ends_with_marker(text[j + 1:i]):
+                segment_start = i + 1
+                break
+        i -= 1
     return text[max(segment_start, floor):start]
 
 
-def _marker_after(text: str, end: int) -> str:
-    """命中终点之后的窗口文本（"2型糖尿病?" 这类后置标记）。"""
+def _marker_after(text: str, end: int, ceiling: int | None = None) -> str:
+    """命中终点之后的窗口文本（"2型糖尿病?" 这类**后置**标记）。
+
+    `ceiling` = **下一个命中的起点**（R14-B2②）：后置标记属于它紧跟的那个要素，
+    窗口不得越过下一个要素 —— 「2型糖尿病疑似房颤」里「疑似」修饰的是房颤。
+    只认**后置**标记（`_SUSPICION_POSTFIX`），前置标记不参与 after 窗口。
+
+    空白同样是软分隔：空白**后**那个词若只由后置标记组成（「2型糖尿病 待排」）
+    则继续；否则（「2型糖尿病 疟疾待排」）截断。
+    """
     limit = min(len(text), end + _MARKER_WINDOW)
+    if ceiling is not None:
+        limit = min(limit, ceiling)
     segment_end = limit
-    for i in range(end, limit):
-        if _SEGMENT_BREAK.match(text[i]):
+    i = end
+    while i < limit:
+        ch = text[i]
+        if _SEGMENT_BREAK.match(ch):
             segment_end = i
             break
+        if _WHITESPACE.match(ch):
+            j = i + 1
+            while j < len(text) and not (_SEGMENT_BREAK.match(text[j]) or _WHITESPACE.match(text[j])):
+                j += 1
+            token = text[i + 1:j]
+            if not (token and _only_postfix_markers(token)):
+                segment_end = i
+                break
+        i += 1
     return text[end:segment_end]
 
 
@@ -287,13 +360,15 @@ def match_elements_detailed(
     # 否则「无房颤 2型糖尿病」里的「无」会飘到 2 型糖尿病上（R12-Z-1''）。
     accepted.sort(key=lambda item: item[0])
     prev_end = 0
-    for o_start, o_end, element in accepted:
+    for index, (o_start, o_end, element) in enumerate(accepted):
+        # 下一个命中的起点 = after 窗口的上界（R14-B2②）
+        ceiling = accepted[index + 1][0] if index + 1 < len(accepted) else None
         before = _marker_before(original, o_start, floor=prev_end)
-        after = _marker_after(original, o_end)
+        after = _marker_after(original, o_end, ceiling=ceiling)
         prev_end = o_end
         state = "confirmed"
-        if (any(marker in before for marker in _SUSPICION_MARKERS)
-                or any(marker in after for marker in _SUSPICION_MARKERS)):
+        if (any(marker in before for marker in _SUSPICION_PREFIX)
+                or any(marker in after for marker in _SUSPICION_POSTFIX)):
             state = "suspected"
         elif any(marker in before for marker in _NEGATION_MARKERS):
             state = "negated"
