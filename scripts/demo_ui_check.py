@@ -47,6 +47,36 @@ def check(ok: bool, label: str, detail: str = "") -> bool:
     return ok
 
 
+class Abort(Exception):
+    """前置步骤失败后**不再往下跑**：后面的断言会连带失真，还会白等 30s 隐式超时。"""
+
+
+def need(page, selector: str, label: str, timeout: int = 8000, detail: str = "") -> None:
+    """等一个**必须出现**的元素。等不到就记一条 FAIL 并中止流程。
+
+    为什么需要它：Playwright 的 `click()` / `inner_text()` 找不到元素时会等满
+    默认 30s 再抛未捕获异常 —— 脚本直接崩掉，**连汇总都不打印**。
+    对一个「用来证明演示没坏」的自检来说，静默崩溃比失败更糟。
+    """
+    try:
+        page.wait_for_selector(selector, timeout=timeout, state="visible")
+    except Exception:
+        check(False, label,
+              f"{timeout}ms 内等不到 {selector}" + (f"；{detail}" if detail else ""))
+        raise Abort() from None
+
+
+def _summary() -> int:
+    failed = [label for ok, label in results if not ok]
+    print()
+    print(f"合计 {len(results)} 项，失败 {len(failed)} 项")
+    if failed:
+        print("失败项：" + "、".join(failed))
+        return 1
+    print("全部通过。")
+    return 0
+
+
 def _chrome() -> str | None:
     for path in CHROME_CANDIDATES:
         if os.path.exists(path):
@@ -80,26 +110,54 @@ def run(base_url: str, headless: bool) -> int:
         page.on("console",
                 lambda m: errors.append(f"console.error: {m.text}")
                 if m.type == "error" else None)
-        page.goto(f"{base_url}console/", wait_until="networkidle")
-        page.wait_for_timeout(1000)
+        page.goto(f"{base_url}console/", wait_until="domcontentloaded")
+        need(page, "#btn-new-case", "⓪ 工作台载入", timeout=15000)
+        page.wait_for_timeout(600)
 
         # ---- 受理一件（每次新建，避免依赖库里的既有状态）----
+        prev_id = ""
+        if page.locator(".case-head h2").count():
+            prev_id = page.locator(".case-head h2").first.inner_text().split(" ")[0]
         page.click("#btn-new-case")
         page.wait_for_timeout(300)
         page.fill("#reason-input", "演示自检：受理示例件")
         page.click("#modal-foot .btn-primary")
         page.wait_for_timeout(1500)
-        case_id = page.locator(".case-head h2").first.inner_text().split(" ")[0]
-        check(bool(case_id), "① 受理示例件", case_id)
+        # ① 必须是**真判定**。1.27 排查发现：此前只读「当前选中案件」的标题，
+        # 新件根本没被选中也是 PASS —— 干净演示库上第 ② 步因此超时（假通过）。
+        # 现在要求两件事同时成立：右栏案件号**变了**，且列表里被选中的那行就是它。
+        new_id = page.locator(".case-head h2").first.inner_text().split(" ")[0]
+        rows = page.locator("tr.is-selected")
+        selected_id = rows.first.get_attribute("data-case") if rows.count() else ""
+        check(bool(new_id) and new_id != prev_id and selected_id == new_id,
+              "① 受理示例件并自动选中新件",
+              f"{prev_id or '（空）'} → {new_id}；列表选中行 {selected_id or '（无）'}")
+
+        # ---- ①b 同一页面连续受理第二件 ----
+        # 案件号若只在模块加载时算一次，第二次点「受理示例件」必然撞
+        # POST /cases 的 409 CASE_EXISTS（服务端禁止同 case_id 重提）。
+        page.click("#btn-new-case")
+        page.wait_for_timeout(300)
+        page.fill("#reason-input", "演示自检：连续受理第二件")
+        page.click("#modal-foot .btn-primary")
+        page.wait_for_timeout(1500)
+        second_id = page.locator(".case-head h2").first.inner_text().split(" ")[0]
+        err_toasts = page.locator(".toast.is-error").count()
+        check(second_id != new_id and err_toasts == 0,
+              "①b 连续受理两件不撞 409",
+              f"{new_id} → {second_id}；错误提示 {err_toasts} 条")
 
         # ---- 双岗签核 ----
         switch(page, "李医保")
+        need(page, '[data-sign="cost"][data-conclusion="agree"]', "② 费用侧签核入口",
+             detail="受理后右栏必须是刚建的待签核件")
         page.click('[data-sign="cost"][data-conclusion="agree"]')
         page.wait_for_timeout(300)
         page.fill("#reason-input", "费用侧线索已逐条核对")
         page.click("#modal-foot .btn-primary")
         page.wait_for_timeout(1300)
         switch(page, "张药师")
+        need(page, '[data-sign="drug"][data-conclusion="agree"]', "② 用药侧签核入口")
         page.click('[data-sign="drug"][data-conclusion="agree"]')
         page.wait_for_timeout(300)
         page.fill("#reason-input", "用药侧线索已逐条核对")
@@ -118,6 +176,7 @@ def run(base_url: str, headless: bool) -> int:
               "② 双岗签核 + 跨闸门裁决", "归档按钮出现")
 
         # ---- 申诉 ----
+        need(page, "[data-appeal]", "③ 申诉入口")
         page.locator("[data-appeal]").first.click()
         page.wait_for_timeout(300)
         page.fill("#appeal-reason", "该用药存在临床必要性，属合理用药")
@@ -130,6 +189,7 @@ def run(base_url: str, headless: bool) -> int:
 
         # ---- 证据包 ----
         switch(page, "赵医保")
+        need(page, "[data-pack]", "④ 证据包入口")
         page.locator("[data-pack]").first.click()
         page.wait_for_timeout(1400)
         layers = page.locator("#modal-body .clue").count()
@@ -138,6 +198,7 @@ def run(base_url: str, headless: bool) -> int:
         page.wait_for_timeout(400)
 
         # ---- 复议裁定 ----
+        need(page, "[data-decide]", "⑤ 复议裁定入口")
         page.locator("[data-decide]").first.click()
         page.wait_for_timeout(400)
         page.fill("#decide-reason", "限价标准与目录一致，申诉不成立，维持原结论")
@@ -147,6 +208,7 @@ def run(base_url: str, headless: bool) -> int:
               "⑤ 复议裁定", "结论已落到申诉回环")
 
         # ---- 审计轨迹 ----
+        need(page, "[data-audit]", "⑥ 审计轨迹入口")
         page.locator("[data-audit]").first.click()
         page.wait_for_timeout(1200)
         events = page.locator("#modal-body .clue").count()
@@ -155,6 +217,7 @@ def run(base_url: str, headless: bool) -> int:
         page.wait_for_timeout(400)
 
         # ---- 归档 ----
+        need(page, "[data-archive]", "⑦ 归档入口")
         page.locator("[data-archive]").first.click()
         page.wait_for_timeout(300)
         page.fill("#reason-input", "双岗已核，无异议，归档")
@@ -164,8 +227,13 @@ def run(base_url: str, headless: bool) -> int:
               "⑦ 归档", page.locator(".case-head h2 .chip").first.inner_text())
 
         # ---- 台账：人工确认 → 发布 ----
-        page.goto(f"{base_url}console/#/ledger", wait_until="networkidle")
-        page.wait_for_timeout(1200)
+        # 台账页曾**间歇性**卡在「载入中…」（5 路并发里 3 个端点一直 pending，未定因）。
+        # 这里不用 networkidle（页面卡住时它自己就会一直等）：等不到候选规则行
+        # 就记一条 FAIL 并中止 —— 宁可如实失败，也不静默崩掉。
+        page.goto(f"{base_url}console/#/ledger", wait_until="domcontentloaded")
+        need(page, 'tr:has-text("COST-SCOPE-002")', "⑧ 台账载入", timeout=15000,
+             detail="页面可能停在「载入中…」")
+        page.wait_for_timeout(800)
         row = page.locator('tr:has-text("COST-SCOPE-002")')
         state_text = row.locator("td").nth(3).inner_text()
         if state_text == "待确认":
@@ -206,14 +274,7 @@ def run(base_url: str, headless: bool) -> int:
         browser.close()
 
     check(not errors, "⑪ 无 JS 运行时错误", "; ".join(errors[:3]))
-    failed = [label for ok, label in results if not ok]
-    print()
-    print(f"合计 {len(results)} 项，失败 {len(failed)} 项")
-    if failed:
-        print("失败项：" + "、".join(failed))
-        return 1
-    print("全部通过。")
-    return 0
+    return _summary()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -222,7 +283,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--headed", action="store_true", help="显示浏览器窗口")
     args = parser.parse_args(argv)
     base = args.url if args.url.endswith("/") else args.url + "/"
-    return run(base, not args.headed)
+    try:
+        return run(base, not args.headed)
+    except Abort:
+        # 前置步骤已经记过 FAIL：直接出汇总，不让异常把汇总吞掉
+        return _summary()
+    except Exception as exc:  # 未预期的超时 / 异常也要落到汇总里
+        check(False, "自检中断（未预期异常）", f"{type(exc).__name__}: {exc}")
+        return _summary()
 
 
 if __name__ == "__main__":

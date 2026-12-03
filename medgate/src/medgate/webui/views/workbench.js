@@ -607,29 +607,47 @@ function openAppeal(clueId) {
  *   · 跨闸门：静脉输液收费但无处方 → 数据冲突（须双岗共同裁决）
  *   · 提示类：二甲双胍说明书提示
  */
-const DEMO_CASE = {
-  case_id: 'DEMO-' + Date.now().toString().slice(-6),
-  region: '江西-南昌',
-  service_date: '2026-03-14',
-  allergies: ['青霉素'],
-  diagnoses: [{ name: '2型糖尿病' }, { name: '上呼吸道感染' }],
-  lines: [
-    { line_ref: 'L1', local_code: 'XY0002', name: '二甲双胍缓释片', spec: '0.5g', price: 0.50, unit: '片' },
-    { line_ref: 'L2', local_code: 'XY0001', name: '阿莫西林胶囊', spec: '0.25g', price: 0.35, unit: '粒' },
-    { line_ref: 'L3', local_code: 'FY0001', name: '静脉输液', price: 5.0, unit: '次', mapping_type: 'service_item' },
-  ],
-  prescriptions: [
-    { rx_ref: 'RX1', name: '二甲双胍缓释片', dosage_form: '片剂', spec: '0.5g', dose: 500, dose_unit: 'mg', dose_basis: 'daily' },
-    { rx_ref: 'RX2', name: '阿莫西林胶囊', dosage_form: '胶囊', spec: '0.25g', dose: 0.25, dose_unit: 'g', dose_basis: 'single', frequency: 3 },
-  ],
-};
+/* 每次受理都**重新生成案件号**：案件号若在模块加载时只算一次，
+ * 同一页面里第二次点「受理示例件」必然撞 POST /cases 的 409 CASE_EXISTS
+ * （服务端不允许同 case_id 重提，见 api.py create_case）。 */
+function demoCase() {
+  return {
+    case_id: 'DEMO-' + Date.now().toString().slice(-6)
+      + String(Math.floor(Math.random() * 90) + 10),
+    region: '江西-南昌',
+    service_date: '2026-03-14',
+    allergies: ['青霉素'],
+    diagnoses: [{ name: '2型糖尿病' }, { name: '上呼吸道感染' }],
+    lines: [
+      { line_ref: 'L1', local_code: 'XY0002', name: '二甲双胍缓释片', spec: '0.5g', price: 0.50, unit: '片' },
+      { line_ref: 'L2', local_code: 'XY0001', name: '阿莫西林胶囊', spec: '0.25g', price: 0.35, unit: '粒' },
+      { line_ref: 'L3', local_code: 'FY0001', name: '静脉输液', price: 5.0, unit: '次', mapping_type: 'service_item' },
+    ],
+    prescriptions: [
+      { rx_ref: 'RX1', name: '二甲双胍缓释片', dosage_form: '片剂', spec: '0.5g', dose: 500, dose_unit: 'mg', dose_basis: 'daily' },
+      { rx_ref: 'RX2', name: '阿莫西林胶囊', dosage_form: '胶囊', spec: '0.25g', dose: 0.25, dose_unit: 'g', dose_basis: 'single', frequency: 3 },
+    ],
+  };
+}
 
 async function openNewCase() {
   reasonModal('受理示例件', {
     hint: '以仓库示例种子数据受理一件费用 + 用药混合件，走完整双闸门。',
     confirmLabel: '受理并核对',
     onSubmit: async () => {
-      await api.createCase(DEMO_CASE);
+      const res = await api.createCase(demoCase());
+      // 受理完必须**自动选中刚建的这一件**：`refresh()` → `renderWorkbench` 只在
+      // `selectedId` 为空 / 失效时才回落到 `cases[0]`，否则右栏还停在上一个案件 ——
+      // 演示时表现为「受理成功了，但看不到自己刚建的件」，自检第 ② 步也正因此超时。
+      const newId = res && res.case_id;
+      if (newId) {
+        // 筛选条件会把新件挡在列表外 → `renderWorkbench` 会把 `selectedId` 判为失效并回落，
+        // 所以受理后清掉筛选，保证「刚建的件一定看得见、且就是被选中的那件」。
+        state.caseStatus = '';
+        state.caseFilter = '';
+        state.selectedId = newId;
+        state.detail = null;
+      }
     },
   });
 }
